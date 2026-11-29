@@ -2,11 +2,13 @@
 """Exercise handoff and command ownership on isolated ROS master 11329."""
 import math
 import os
+from pathlib import Path
 import subprocess
 import sys
 import time
 
 import rospy
+import yaml
 from geometry_msgs.msg import PoseStamped, Twist
 from move_base_msgs.msg import MoveBaseActionFeedback
 from sensor_msgs.msg import JointState, LaserScan
@@ -17,13 +19,27 @@ if os.environ.get('ROS_MASTER_URI') != 'http://127.0.0.1:11329':
     raise SystemExit('This mock only runs on isolated ROS master port 11329')
 rospy.init_node('visual_handoff_offline_mock')
 oblique_case = sys.argv[1] if len(sys.argv) > 1 else None
-if oblique_case not in (None, 'oblique-entrance', 'oblique-stalled', 'occluded-approach'):
+if oblique_case not in (None, 'oblique-entrance', 'oblique-stalled', 'occluded-approach',
+                        'oblique-moving'):
     raise SystemExit(f'Unknown handoff test case: {oblique_case}')
+if rospy.has_param('/visual_handoff_manager'):
+    rospy.delete_param('/visual_handoff_manager')
 rospy.set_param('/visual_handoff_manager/auto_start', True)
 rospy.set_param('/visual_handoff_manager/competition_mode', bool(oblique_case))
 rospy.set_param('/visual_handoff_manager/required_clear_scans', 3)
-rospy.set_param('/robot_geometry/footprint', [[.3483,.245],[.3483,-.245],
-                                              [-.1517,-.245],[-.1517,.245]])
+if oblique_case == 'oblique-moving':
+    rospy.set_param('/visual_handoff_manager/max_handoff_distance', 1.80)
+    rospy.set_param('/visual_handoff_manager/max_handoff_lateral', 0.65)
+    rospy.set_param('/visual_handoff_manager/max_handoff_yaw_rad', 0.70)
+    rospy.set_param('/visual_handoff_manager/handoff_aim_box_center', True)
+    rospy.set_param('/visual_handoff_manager/handoff_box_center_depth', 0.48)
+    stl_yaml = Path(__file__).resolve().parents[2] / 'maze_bridge/config/footprint_stl.yaml'
+    with open(stl_yaml, 'r', encoding='utf-8') as f:
+        footprint = yaml.safe_load(f)['robot_geometry']['footprint']
+    rospy.set_param('/robot_geometry/footprint', footprint)
+else:
+    rospy.set_param('/robot_geometry/footprint', [[.3483,.245],[.3483,-.245],
+                                                  [-.1517,-.245],[-.1517,.245]])
 obs_pub = rospy.Publisher('/blue_target/observation', BlueTargetObservation, queue_size=2)
 scan_pub = rospy.Publisher('/scan', LaserScan, queue_size=2)
 joint_pub = rospy.Publisher('/gimbal/joint_states', JointState, queue_size=2)
@@ -131,6 +147,12 @@ try:
         # Exceed the old 1.5s expiration without republishing approach_goal or target obs.
         far_occluded = run_pose_phase(0.0, 2.2)
         near_occluded = run_pose_phase(3.7, 0.8)
+    elif oblique_case == 'oblique-moving':
+        angle = math.radians(35)
+        blocked = run_phase(True, obstacle=True, wall_x=1.45, wall_angle=angle,
+                            nav_state='APPROACH: navigating', duration=1.5)
+        clear = run_phase(True, obstacle=False, wall_x=1.45, wall_angle=angle,
+                          nav_state='APPROACH: navigating', duration=1.2)
     elif oblique_case:
         angle = math.radians(35)
         moving = run_phase(True, wall_angle=angle, nav_state='APPROACH: navigating')
@@ -170,6 +192,16 @@ if oblique_case == 'occluded-approach':
         f'Near occluded APPROACH did not slow down smoothly: {near_cmds[-5:]}'
     print('PASS: occluded APPROACH keeps cruise speed past 1.5s and slows down near approach_goal')
     rospy.signal_shutdown('occluded approach handoff mock complete')
+    sys.exit(0)
+
+if oblique_case == 'oblique-moving':
+    assert not any(enabled and t < clear[0] for t, enabled in visual_enable), \
+        'Obstructed 35° moving corridor erroneously handed off'
+    assert any(enabled and clear[0] <= t < clear[1] for t, enabled in visual_enable), \
+        'Clear 35° moving corridor did not hand off immediately'
+    assert any(s.startswith('TERMINAL_PARK:') for _, s in states)
+    print('PASS: oblique-moving, 35° wall hands off while moving when clear and rejects obstacle')
+    rospy.signal_shutdown('oblique moving handoff mock complete')
     sys.exit(0)
 
 if oblique_case:

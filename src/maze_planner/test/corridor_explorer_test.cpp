@@ -176,6 +176,64 @@ TEST(FinishVerification, ValidSeenTargetDoesNotCountAsAFalseMarker) {
   EXPECT_FALSE(verify.needsAlternateView());
 }
 
+TEST(FinishEntrance, ObliqueEntranceYawBiasesTowardIncomingAndClamps) {
+  // Wall normal outward = (0, 1) -> parkingYaw = -pi/2 (-90 deg).
+  const maze_planner::WallObservation wall{{4.27, -5.16}, {0.0, 1.0}};
+  const double normal_yaw = maze_planner::parkingYaw(wall);
+  const double max_oblique = 35.0 * M_PI / 180.0;
+  const auto angle_diff = [](double a, double b) {
+    return std::atan2(std::sin(a - b), std::cos(a - b));
+  };
+
+  // Incoming +20 deg from normal_yaw -> preserves +20 deg.
+  const double dir_20 = normal_yaw + 20.0 * M_PI / 180.0;
+  const maze_planner::Point2 robot_20 =
+      wall.marker - 2.0 * maze_planner::Point2(std::cos(dir_20), std::sin(dir_20));
+  const double yaw_20 = maze_planner::obliqueEntranceYaw(wall, robot_20, max_oblique);
+  EXPECT_NEAR(angle_diff(yaw_20, normal_yaw), 20.0 * M_PI / 180.0, 1e-6);
+
+  // Incoming +60 deg from normal_yaw -> clamped to +35 deg.
+  const double dir_60 = normal_yaw + 60.0 * M_PI / 180.0;
+  const maze_planner::Point2 robot_60 =
+      wall.marker - 2.0 * maze_planner::Point2(std::cos(dir_60), std::sin(dir_60));
+  const double yaw_60 = maze_planner::obliqueEntranceYaw(wall, robot_60, max_oblique);
+  EXPECT_NEAR(angle_diff(yaw_60, normal_yaw), max_oblique, 1e-6);
+
+  // Incoming -60 deg from normal_yaw -> clamped to -35 deg.
+  const double dir_neg60 = normal_yaw - 60.0 * M_PI / 180.0;
+  const maze_planner::Point2 robot_neg60 =
+      wall.marker - 2.0 * maze_planner::Point2(std::cos(dir_neg60), std::sin(dir_neg60));
+  const double yaw_neg60 = maze_planner::obliqueEntranceYaw(wall, robot_neg60, max_oblique);
+  EXPECT_NEAR(angle_diff(yaw_neg60, normal_yaw), -max_oblique, 1e-6);
+
+  // Disabled (0 deg) or robot too close (<0.25m) -> falls back to normal_yaw.
+  EXPECT_NEAR(angle_diff(maze_planner::obliqueEntranceYaw(wall, robot_20, 0.0), normal_yaw),
+              0.0, 1e-6);
+  const maze_planner::Point2 robot_near = wall.marker + maze_planner::Point2(0.0, 0.15);
+  EXPECT_NEAR(angle_diff(maze_planner::obliqueEntranceYaw(wall, robot_near, max_oblique),
+                         normal_yaw),
+              0.0, 1e-6);
+}
+
+TEST(FinishEntrance, EntranceGoalRefreshHysteresisByDistance) {
+  // Far (>2.0m): suppresses small 6 deg / 0.30m jitter; refreshes on >=0.45m or >=0.35 rad.
+  EXPECT_FALSE(maze_planner::shouldRefreshEntranceGoal(4.5, 0.40, 0.30, true, 0.25));
+  EXPECT_FALSE(maze_planner::shouldRefreshEntranceGoal(4.5, 0.20, M_PI / 20.0, false, 0.25));
+  EXPECT_TRUE(maze_planner::shouldRefreshEntranceGoal(4.5, 0.46, 0.05, true, 0.25));
+  EXPECT_TRUE(maze_planner::shouldRefreshEntranceGoal(4.5, 0.05, 0.36, true, 0.25));
+
+  // Mid (1.0m..2.0m): refreshes on >=0.30m or >=0.25 rad.
+  EXPECT_FALSE(maze_planner::shouldRefreshEntranceGoal(1.5, 0.28, 0.24, true, 0.25));
+  EXPECT_TRUE(maze_planner::shouldRefreshEntranceGoal(1.5, 0.31, 0.05, true, 0.25));
+  EXPECT_TRUE(maze_planner::shouldRefreshEntranceGoal(1.5, 0.05, 0.26, true, 0.25));
+
+  // Near (<=1.0m): wall_valid preserves 0.30m / 0.25 rad; unanchored preserves 0.25m / 6 deg.
+  EXPECT_FALSE(maze_planner::shouldRefreshEntranceGoal(0.8, 0.28, 0.24, true, 0.25));
+  EXPECT_TRUE(maze_planner::shouldRefreshEntranceGoal(0.8, 0.31, 0.0, true, 0.25));
+  EXPECT_FALSE(maze_planner::shouldRefreshEntranceGoal(0.8, 0.20, 0.08, false, 0.25));
+  EXPECT_TRUE(maze_planner::shouldRefreshEntranceGoal(0.8, 0.05, M_PI / 25.0, false, 0.25));
+}
+
 int main(int argc, char** argv) {
   testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();

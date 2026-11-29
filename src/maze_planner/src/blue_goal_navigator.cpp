@@ -115,6 +115,10 @@ class BlueGoalNavigator {
     pnh_.param<double>("approach_clearance", approach_clearance_, 0.46);
     pnh_.param<double>("goal_update_distance", goal_update_distance_, 0.25);
     pnh_.param<double>("goal_update_period", goal_update_period_, 2.0);
+    double entrance_max_oblique_deg = 0.0;
+    pnh_.param<double>("entrance_max_oblique_deg", entrance_max_oblique_deg, 0.0);
+    entrance_max_oblique_rad_ =
+        clampValue(entrance_max_oblique_deg, 0.0, 90.0) * M_PI / 180.0;
     pnh_.param<double>("map_target_margin", map_target_margin_, 0.50);
     map_target_margin_ = std::max(0.0, map_target_margin_);
     pnh_.param<double>("search_spacing", search_spacing_, 1.5);
@@ -1459,22 +1463,30 @@ class BlueGoalNavigator {
     }
 
     maze_planner::Point2 entrance;
-    const double yaw = maze_planner::parkingYaw(wall);
+    double yaw = maze_planner::parkingYaw(wall);
     if (maze_planner::selectFinishEntrance(grid, wall, footprint_, rejected_entrances_, &entrance,
           planner_collision_padding_, &robot, robot_yaw, verification_.needsAlternateView(),
           &map_, true)) {
+      if (entrance_max_oblique_rad_ > 0.0) {
+        const double candidate_yaw =
+            maze_planner::obliqueEntranceYaw(wall, robot, entrance_max_oblique_rad_);
+        if (grid.footprintClear(entrance, candidate_yaw, footprint_, planner_collision_padding_)) {
+          yaw = candidate_yaw;
+        }
+      }
       entrance_unavailable_since_ = ros::Time();
       last_approach_update_ = now;
-      if (refreshing_entrance) {
-        const bool near_anchored = locked_target_.wall_valid &&
-            maze_planner::norm(robot - current) <= 1.0;
-        const double distance = near_anchored ? .30 : goal_update_distance_;
-        const double angle = near_anchored ? .25 : M_PI / 30;
-        if (maze_planner::norm(entrance - current) < distance &&
-            std::fabs(yawDifference(current_approach_yaw_, yaw)) < angle) return true;
+      if (refreshing_entrance &&
+          !maze_planner::shouldRefreshEntranceGoal(
+              maze_planner::norm(robot - current),
+              maze_planner::norm(entrance - current),
+              yawDifference(current_approach_yaw_, yaw),
+              locked_target_.wall_valid,
+              goal_update_distance_)) {
+        return true;
       }
       if (state_ == State::OBSERVE) publishObservationTurn(0.0);
-      if (goal_active_) move_base_.cancelGoal();
+      if (goal_active_ && !refreshing_entrance) move_base_.cancelGoal();
       have_entrance_goal_ = true;
       current_approach_goal_ = {entrance.x, entrance.y};
       current_approach_yaw_ = yaw;
@@ -1868,6 +1880,7 @@ class BlueGoalNavigator {
   double approach_clearance_{0.46};
   double goal_update_distance_{0.25};
   double goal_update_period_{2.0};
+  double entrance_max_oblique_rad_{0.0};
   double map_target_margin_{.50};
   double search_spacing_{1.5};
   double search_clearance_{0.50};

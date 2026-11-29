@@ -58,6 +58,9 @@ class VisualHandoffManager {
     pnh_.param<double>("corridor_sample_step", corridor_params_.sample_step, .10);
     pnh_.param<double>("corridor_ray_margin", corridor_params_.ray_margin, .04);
     pnh_.param<double>("turn_check_rate", corridor_params_.turn_rate, .25);
+    pnh_.param<bool>("handoff_aim_box_center", handoff_aim_box_center_, false);
+    pnh_.param<double>("handoff_box_center_depth", handoff_box_center_depth_, .48);
+    handoff_box_center_depth_ = std::max(0.0, handoff_box_center_depth_);
     required_clear_scans_ = std::max(1, required_clear_scans_);
     max_target_range_ = std::max(.5, max_target_range_);
     range_absolute_tolerance_ = std::max(0.0, range_absolute_tolerance_);
@@ -332,10 +335,21 @@ class VisualHandoffManager {
       *reason += geometry.str();
       return false;
     }
+    maze_planner::Point2 sweep_target = wall.marker;
+    maze_planner::HandoffCorridorParameters check_params = corridor_params_;
+    if (handoff_aim_box_center_ &&
+        depth > std::max(0.65, handoff_box_center_depth_ + 0.10)) {
+      const maze_planner::Point2 aim =
+          wall.marker + handoff_box_center_depth_ * wall.outward;
+      if (maze_planner::norm(aim) > 0.20) {
+        sweep_target = aim;
+        check_params.check_standoff = 0.0;
+      }
+    }
     // The same swept-body and observed-ray check also governs the entrance
     // fallback. Arriving at a navigation goal never proves the corridor clear.
     const bool clear = maze_planner::handoffCorridorClear(scan_, obstacles, footprint_,
-        wall.marker.x, wall.marker.y, corridor_params_, reason);
+        sweep_target.x, sweep_target.y, check_params, reason);
     if (!clear) *reason += geometry.str();
     return clear;
   }
@@ -412,6 +426,8 @@ class VisualHandoffManager {
   ros::Time nav_wait_since_;
   Mode mode_{Mode::IDLE};
   bool auto_start_{false}, competition_mode_{false};
+  bool handoff_aim_box_center_{false};
+  double handoff_box_center_depth_{.48};
   bool have_observation_{false}, have_camera_info_{false};
   int required_clear_scans_{3}, clear_scans_{0};
   double max_handoff_distance_{1.30};

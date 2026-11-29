@@ -308,4 +308,44 @@ inline bool selectFinishEntrance(const CorridorGrid& grid, const WallObservation
   return false;
 }
 
+// Compute an oblique entrance yaw biased toward the natural incoming
+// direction from robot -> wall.marker, clamped within ±max_oblique_rad
+// of parkingYaw(wall).
+inline double obliqueEntranceYaw(const WallObservation& wall,
+                                 const Point2& robot,
+                                 double max_oblique_rad) {
+  const double normal_yaw = parkingYaw(wall);
+  if (!(max_oblique_rad > 0.0) || !std::isfinite(max_oblique_rad)) return normal_yaw;
+  const Point2 to_target = wall.marker - robot;
+  if (norm(to_target) < 0.25) return normal_yaw;
+  const double incoming = std::atan2(to_target.y, to_target.x);
+  const double delta = std::atan2(std::sin(incoming - normal_yaw),
+                                  std::cos(incoming - normal_yaw));
+  const double clamped = std::max(-max_oblique_rad,
+                                  std::min(max_oblique_rad, delta));
+  return std::atan2(std::sin(normal_yaw + clamped),
+                    std::cos(normal_yaw + clamped));
+}
+
+// Distance-tiered hysteresis for refreshing an active finish-entrance goal.
+inline bool shouldRefreshEntranceGoal(double robot_to_goal,
+                                      double goal_shift,
+                                      double yaw_shift,
+                                      bool wall_valid,
+                                      double goal_update_distance) {
+  double distance_threshold = 0.30;
+  double angle_threshold = 0.25;
+  if (robot_to_goal > 2.0) {
+    distance_threshold = std::max(0.45, goal_update_distance);
+    angle_threshold = 0.35;
+  } else if (robot_to_goal > 1.0) {
+    distance_threshold = std::max(0.30, goal_update_distance);
+    angle_threshold = 0.25;
+  } else {
+    distance_threshold = wall_valid ? 0.30 : goal_update_distance;
+    angle_threshold = wall_valid ? 0.25 : M_PI / 30.0;
+  }
+  return goal_shift >= distance_threshold || std::fabs(yaw_shift) >= angle_threshold;
+}
+
 }  // namespace maze_planner

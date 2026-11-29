@@ -44,6 +44,19 @@ class DirectVisualController {
     pnh_.param<double>("gimbal_sweep_hold_time", gimbal_sweep_hold_time_, 2.6);
     pnh_.param<double>("metric_stop_depth_min", params_.metric_stop_depth_min, .48);
     pnh_.param<double>("metric_stop_depth_max", params_.metric_stop_depth_max, .63);
+    double max_parking_yaw_deg = 8.0;
+    pnh_.param<double>("max_parking_yaw_deg", max_parking_yaw_deg, 8.0);
+    max_parking_yaw_deg = std::max(0.0, std::min(90.0, max_parking_yaw_deg));
+    params_.max_parking_yaw_rad = max_parking_yaw_deg * M_PI / 180.0;
+    const double default_align_exit_deg = std::max(
+        0.0, std::min(0.65 * max_parking_yaw_deg, max_parking_yaw_deg - 4.0));
+    double align_exit_yaw_deg = default_align_exit_deg;
+    pnh_.param<double>("align_exit_yaw_deg", align_exit_yaw_deg, default_align_exit_deg);
+    params_.align_exit_yaw_rad =
+        std::max(0.0, std::min(90.0, align_exit_yaw_deg)) * M_PI / 180.0;
+    pnh_.param<double>("finish_box_margin", params_.finish_box_margin, 0.02);
+    pnh_.param<bool>("aim_finish_box_center", params_.aim_finish_box_center, false);
+    pnh_.param<double>("finish_box_center_depth", params_.finish_box_center_depth, 0.48);
     pnh_.param<double>("scan_timeout", scan_timeout_, 0.5);
     pnh_.param<double>("observation_timeout", observation_timeout_, 0.5);
     pnh_.param<double>("joint_timeout", joint_timeout_, 1.5);
@@ -54,6 +67,8 @@ class DirectVisualController {
     params_.stop_ratio = std::max(0.0, std::min(1.0, params_.stop_ratio));
     params_.stop_bearing = std::max(0.0, std::min(M_PI, params_.stop_bearing));
     params_.lookahead_time = std::max(0.1, params_.lookahead_time);
+    params_.finish_box_margin = std::max(0.0, std::min(0.35, params_.finish_box_margin));
+    params_.finish_box_center_depth = std::max(0.0, params_.finish_box_center_depth);
 
     // The exact same STL polygon is loaded into the serial bridge below.
     footprint_.padding = 0.0;

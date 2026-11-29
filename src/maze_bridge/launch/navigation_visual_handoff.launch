@@ -25,17 +25,24 @@
   <arg name="allow_controlled_reverse" default="true"/>
   <arg name="fallback_hfov_deg" default="75.0"/>
   <arg name="camera_pitch_offset" default="-0.056"/>
-  <arg name="visual_max_speed" default="0.30"/>
+  <arg name="visual_max_speed" default="0.45"/>
   <arg name="visual_max_turn" default="0.50"/>
   <arg name="stop_ratio" default="0.16"/>
   <arg name="facing_tolerance_deg" default="5.0"/>
   <arg name="safety_stop_distance" default="0.12"/>
   <arg name="clear_scans" default="3"/>
-  <arg name="max_handoff_distance" default="1.50"/>
-  <arg name="max_handoff_lateral" default="0.38"/>
-  <arg name="max_handoff_yaw_rad" default="0.40"/>
+  <arg name="max_handoff_distance" default="1.80"/>
+  <arg name="max_handoff_lateral" default="0.65"/>
+  <arg name="max_handoff_yaw_rad" default="0.70"/>
   <arg name="entrance_max_handoff_lateral" default="0.75"/>
-  <arg name="entrance_max_handoff_yaw_rad" default="0.65"/>
+  <arg name="entrance_max_handoff_yaw_rad" default="0.80"/>
+  <arg name="entrance_max_oblique_deg" default="35.0"/>
+  <arg name="handoff_aim_box_center" default="true"/>
+  <arg name="handoff_box_center_depth" default="0.48"/>
+  <arg name="max_parking_yaw_deg" default="35.0"/>
+  <arg name="finish_box_margin" default="0.03"/>
+  <arg name="aim_finish_box_center" default="true"/>
+  <arg name="finish_box_center_depth" default="0.48"/>
   <arg name="max_target_range" default="8.0"/>
   <arg name="range_absolute_tolerance" default="0.25"/>
   <arg name="range_relative_tolerance" default="0.30"/>
@@ -142,6 +149,7 @@
     <param name="search_goal_timeout" value="30.0"/>
     <param name="visual_tracking_parking_enabled" value="false"/>
     <param name="wall_parking_enabled" value="true"/>
+    <param name="entrance_max_oblique_deg" value="$(arg entrance_max_oblique_deg)"/>
   </node>
 
   <node pkg="maze_planner" type="direct_visual_controller" name="handoff_direct_visual" output="screen">
@@ -157,8 +165,12 @@
     <param name="stop_ratio" value="$(arg stop_ratio)"/>
     <param name="terminal_only" value="true"/>
     <param name="gimbal_sweep_hold_time" value="2.6"/>
-    <param name="metric_stop_depth_min" value="0.48"/>
+    <param name="metric_stop_depth_min" value="0.46"/>
     <param name="metric_stop_depth_max" value="0.63"/>
+    <param name="max_parking_yaw_deg" value="$(arg max_parking_yaw_deg)"/>
+    <param name="finish_box_margin" value="$(arg finish_box_margin)"/>
+    <param name="aim_finish_box_center" value="$(arg aim_finish_box_center)"/>
+    <param name="finish_box_center_depth" value="$(arg finish_box_center_depth)"/>
     <param name="fallback_hfov_deg" value="$(arg fallback_hfov_deg)"/>
     <param name="camera_pitch_offset" value="$(arg camera_pitch_offset)"/>
     <param name="facing_tolerance_deg" value="$(arg facing_tolerance_deg)"/>
@@ -186,6 +198,8 @@
     <param name="range_absolute_tolerance" value="$(arg range_absolute_tolerance)"/>
     <param name="range_relative_tolerance" value="$(arg range_relative_tolerance)"/>
     <param name="corridor_check_standoff" value="$(arg corridor_check_standoff)"/>
+    <param name="handoff_aim_box_center" value="$(arg handoff_aim_box_center)"/>
+    <param name="handoff_box_center_depth" value="$(arg handoff_box_center_depth)"/>
     <param name="max_sensor_skew" value="$(arg max_sensor_skew)"/>
   </node>
 </launch>

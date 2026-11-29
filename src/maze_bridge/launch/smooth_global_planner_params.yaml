@@ -1,9 +1,9 @@
 SmoothGlobalPlanner:
   source_planner_ns: GlobalPlanner
   sample_spacing: 0.025
-  shortcut_deviation: 0.06
+  shortcut_deviation: 0.12
   shortcut_length: 0.80
-  preferred_radius: 0.35
+  preferred_radius: 0.55
   smoothing_clearance: 0.05
   collision_padding: 0.02
   # Limits search/rounding work; mandatory final sweep checking still runs.

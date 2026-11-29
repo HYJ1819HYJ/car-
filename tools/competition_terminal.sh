@@ -577,9 +577,14 @@ case "$action" in
               map_file:=/workspace/field/map.yaml
               initial_pose_x:="$x" initial_pose_y:="$y" initial_pose_a:="$yaw"
               max_speed:="${COMPETITION_MAX_SPEED:-1.00}" max_turn:="${COMPETITION_MAX_TURN:-1.00}"
-              visual_max_speed:="${COMPETITION_VISUAL_MAX_SPEED:-0.30}" visual_max_turn:="${COMPETITION_VISUAL_MAX_TURN:-0.50}"
               auto_start:=false show_rviz:=false base_port:=/dev/ttyUSB0
               gimbal_port:=/dev/ttyUSB1 camera_device:=/dev/video4)
+      if [[ -n "${COMPETITION_VISUAL_MAX_SPEED:-}" ]]; then
+        launch+=(visual_max_speed:="$COMPETITION_VISUAL_MAX_SPEED")
+      fi
+      if [[ -n "${COMPETITION_VISUAL_MAX_TURN:-}" ]]; then
+        launch+=(visual_max_turn:="$COMPETITION_VISUAL_MAX_TURN")
+      fi
       if [[ -s "$field_dir/lidar_self_echo.yaml" ]]; then
         launch+=(lidar_self_echo_config:=/workspace/field/lidar_self_echo.yaml)
       fi

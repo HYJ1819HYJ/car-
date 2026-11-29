@@ -29,6 +29,11 @@ struct ReactiveParameters {
   bool terminal_only{false};
   double wall_align_enable_distance{0.65};
   double wall_align_lateral_deadband{0.10};
+  double max_parking_yaw_rad{8.0 * M_PI / 180.0};
+  double align_exit_yaw_rad{-1.0};
+  double finish_box_margin{0.02};
+  bool aim_finish_box_center{false};
+  double finish_box_center_depth{0.48};
 };
 
 struct ReactiveInput {
@@ -84,6 +89,14 @@ inline double reactiveApproachSpeed(const ReactiveInput& input,
   return low + (p.max_speed - low) * std::min(area_scale, dist_scale);
 }
 
+inline double effectiveAlignExitYaw(const ReactiveParameters& p) {
+  if (p.align_exit_yaw_rad >= 0.0) {
+    return std::min(p.align_exit_yaw_rad, p.max_parking_yaw_rad);
+  }
+  return std::max(0.0, std::min(0.65 * p.max_parking_yaw_rad,
+                                p.max_parking_yaw_rad - 4.0 * M_PI / 180.0));
+}
+
 inline bool parkingStopReached(const ReactiveInput& input, const ReactiveParameters& p) {
   if (!input.wall_valid) {
     return input.permit_visual_stop && visualStopReached(input.target_visible, input.contour_ratio,
@@ -92,7 +105,8 @@ inline bool parkingStopReached(const ReactiveInput& input, const ReactiveParamet
   const WallObservation wall{input.wall_marker, input.wall_outward};
   const double depth = -dot(wall.marker, wall.outward);
   const double lateral = std::abs(dot(wall.marker, {-wall.outward.y, wall.outward.x}));
-  if (depth > .70 || std::abs(parkingYaw(wall)) > 8.0 * M_PI / 180.0) return false;
+  const double yaw_err = std::abs(parkingYaw(wall));
+  if (depth > .70 || yaw_err > p.max_parking_yaw_rad) return false;
   std::vector<Point2> footprint;
   for (const auto& vertex : input.footprint.vertices) footprint.emplace_back(vertex.x, vertex.y);
   if (footprint.size() < 3) {
@@ -101,10 +115,12 @@ inline bool parkingStopReached(const ReactiveInput& input, const ReactiveParamet
                  {f.rear, -f.half_width}, {f.rear, f.half_width}};
   }
   if (depth >= p.metric_stop_depth_min && depth <= p.metric_stop_depth_max &&
-      lateral <= .14 && footprintInsideFinish(wall, {}, 0.0, footprint, .80, .02)) return true;
+      footprintInsideFinish(wall, {}, 0.0, footprint, .80, p.finish_box_margin))
+    return true;
   // The relaxed measured-depth path still checks all vertices at actual yaw.
   return depth >= std::min(.47, p.metric_stop_depth_min) && depth <= p.metric_stop_depth_max &&
-         lateral <= .14 && std::abs(input.bearing) <= M_PI / 30.0 &&
+         yaw_err <= 8.0 * M_PI / 180.0 && lateral <= .14 &&
+         std::abs(input.bearing) <= M_PI / 30.0 &&
          footprintInsideFinish(wall, {}, 0.0, footprint);
 }
 
@@ -115,6 +131,16 @@ inline double wallAlignedSteeringBearing(const ReactiveInput& input,
   }
   const double normal_dist =
       dot(Point2(-input.wall_marker.x, -input.wall_marker.y), input.wall_outward);
+  if (p.aim_finish_box_center) {
+    const double aim_switch_depth =
+        std::max(p.wall_align_enable_distance, p.finish_box_center_depth + 0.08);
+    if (normal_dist > aim_switch_depth) {
+      const Point2 aim =
+          input.wall_marker + p.finish_box_center_depth * input.wall_outward;
+      if (norm(aim) > 0.10) return std::atan2(aim.y, aim.x);
+    }
+    return input.bearing;
+  }
   const Point2 tangent(-input.wall_outward.y, input.wall_outward.x);
   const double lat_offset = std::fabs(dot(input.wall_marker, tangent));
   if (normal_dist <= p.wall_align_enable_distance ||
@@ -164,11 +190,23 @@ inline ReactiveCommand reactiveVisualCommand(const ReactiveInput& input,
                             input.contour_ratio + 1e-7 >= p.stop_ratio;
   const double wall_depth = -dot(input.wall_marker, input.wall_outward);
   const double normal_yaw = parkingYaw({input.wall_marker, input.wall_outward});
-  const double yaw_threshold = (previously_aligning ? 4.0 : 8.0) * M_PI / 180.0;
+  const double yaw_threshold = previously_aligning
+      ? effectiveAlignExitYaw(p)
+      : p.max_parking_yaw_rad;
   const bool final_yaw_align = input.wall_valid && wall_depth <= .65 &&
       std::abs(normal_yaw) > yaw_threshold;
   const double steer_threshold = previously_aligning ? .65 * p.turn_before_drive : p.turn_before_drive;
   const bool steer_align = std::fabs(steer_bearing) >= steer_threshold;
+  if (p.terminal_only && input.wall_valid && wall_depth <= .65 &&
+      !final_yaw_align && steer_align) {
+    const double steer_vs_normal = std::atan2(
+        std::sin(steer_bearing - normal_yaw),
+        std::cos(steer_bearing - normal_yaw));
+    if (std::fabs(steer_vs_normal) > p.max_parking_yaw_rad) {
+      result.state = "BLOCKED";
+      return result;
+    }
+  }
   if (visual_align || final_yaw_align || steer_align) {
     result.state = "ALIGN";
     const double align_target =
@@ -195,11 +233,7 @@ inline ReactiveCommand reactiveVisualCommand(const ReactiveInput& input,
   // estimated paper plane. The paper's own wall remains the approach target.
   const bool obstacle = input.front_clearance < p.avoid_distance &&
       input.front_clearance + p.target_distance_margin < input.target_front_distance;
-  if (obstacle) {
-    if (p.terminal_only) {
-      result.state = "BLOCKED";
-      return result;
-    }
+  if (obstacle && !p.terminal_only) {
     double left_near = std::numeric_limits<double>::infinity();
     double right_near = std::numeric_limits<double>::infinity();
     for (const auto& point : input.obstacles) {
@@ -238,6 +272,21 @@ inline ReactiveCommand reactiveVisualCommand(const ReactiveInput& input,
   result.w = clipped(p.turn_gain*steer_bearing, p.max_turn);
   result.state = "APPROACH";
   double duration = .60;
+  if (p.terminal_only && obstacle) {
+    // In terminal_only mode an oblique approach next to a side wall can trigger
+    // straight-ahead front_clearance even when the curved steering arc stays
+    // clear. Verify the full swept arc over avoid_distance (and conservatively
+    // block if no obstacle cloud is available to verify against).
+    if (input.obstacles.empty()) {
+      result.v = result.w = 0.0;
+      result.state = "BLOCKED";
+      return result;
+    }
+    if (result.v > 0.0) {
+      duration = std::min(p.lookahead_time,
+                          std::max(duration, p.avoid_distance / result.v));
+    }
+  }
   if (p.terminal_only && input.wall_valid && result.v > 0.0) {
     // Wall-normal progress cannot exceed the commanded travel distance.
     // Keep a full control period inside the predicted path even at the depth limit.

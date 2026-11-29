@@ -32,7 +32,7 @@ TebLocalPlannerROS:
   max_vel_theta: 0.90
   acc_lim_x: 0.65
   acc_lim_y: 0.0
-  acc_lim_theta: 1.50
+  acc_lim_theta: 1.10
   min_turning_radius: 0.0
   wheelbase: 0.0
   cmd_angle_instead_rotvel: false
@@ -49,11 +49,11 @@ TebLocalPlannerROS:
   footprint_model:
     type: polygon
     vertices: [[0.3483, 0.24], [0.3483, -0.24], [-0.1517, -0.24], [-0.1517, 0.24]]
-  # Prefer at least 6 cm outside the real body, with a weaker preference
-  # extending to 12 cm. These are optimization penalties, not guarantees.
-  min_obstacle_dist: 0.06
-  inflation_dist: 0.12
-  dynamic_obstacle_inflation_dist: 0.12
+  # Prefer at least 7 cm outside the real body, with a weaker preference
+  # extending to 14 cm. These are optimization penalties, not guarantees.
+  min_obstacle_dist: 0.07
+  inflation_dist: 0.14
+  dynamic_obstacle_inflation_dist: 0.14
   include_costmap_obstacles: true
   include_dynamic_obstacles: false
   costmap_obstacles_behind_robot_dist: 0.60
@@ -71,11 +71,11 @@ TebLocalPlannerROS:
   weight_max_vel_x: 2.0
   weight_max_vel_theta: 5.0
   weight_acc_lim_x: 1.0
-  weight_acc_lim_theta: 5.0
+  weight_acc_lim_theta: 8.0
   weight_kinematics_nh: 1000.0
   weight_kinematics_forward_drive: 40.0
   weight_kinematics_turning_radius: 1.0
-  weight_optimaltime: 1.0
+  weight_optimaltime: 2.5
   weight_shortest_path: 0.0
   weight_obstacle: 50.0
   weight_inflation: 1.0

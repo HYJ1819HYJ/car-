@@ -181,6 +181,136 @@ TEST(DirectReactive, ApproachSweepsToStopDepthAndStillBlocksNearbyObstacles) {
   EXPECT_DOUBLE_EQ(command.v, 0.0);
 }
 
+TEST(DirectReactive, ObliqueParkingStopsInsideFinishWithoutAlignSpin) {
+  maze_planner::ReactiveParameters p;
+  p.terminal_only = true;
+  p.max_speed = 0.45;
+  p.max_turn = 0.50;
+  p.max_parking_yaw_rad = 35.0 * M_PI / 180.0;
+  p.aim_finish_box_center = true;
+  p.finish_box_center_depth = 0.48;
+  p.finish_box_margin = 0.03;
+  p.metric_stop_depth_min = 0.46;
+  p.metric_stop_depth_max = 0.63;
+
+  // Real 24-vertex chamfered STL footprint from src/maze_bridge/config/footprint_stl.yaml.
+  stm32_bridge::SafetyFootprint stl_footprint;
+  stl_footprint.vertices = {
+      {0.140278153, 0.245001},    {-0.056407332, 0.245001},
+      {-0.06398156, 0.242971492}, {-0.070770555, 0.239051863},
+      {-0.076506663, 0.233315756},{-0.116634234, 0.163812763},
+      {-0.1517218, 0.032864185},  {-0.1517218, -0.032864201},
+      {-0.11663423, -0.163812793},{-0.076506678, -0.233315752},
+      {-0.070770588, -0.239051842},{-0.063981594, -0.242971469},
+      {-0.056407283, -0.245001},  {0.14027815, -0.245001},
+      {0.203040853, -0.228183784},{0.251784475, -0.200041641},
+      {0.298029454, -0.153796662},{0.331332336, -0.096114379},
+      {0.3482802, -0.032864089},  {0.3482802, 0.032864073},
+      {0.33133234, 0.096114349},  {0.298029423, 0.153796693},
+      {0.25178447, 0.200041646},  {0.203040856, 0.228183784}};
+  ASSERT_TRUE(stm32_bridge::normalizeConvexFootprint(&stl_footprint.vertices));
+  stl_footprint.front = 0.3482802;
+  stl_footprint.rear = -0.1517218;
+  stl_footprint.half_width = 0.245001;
+  stl_footprint.padding = 0.03;
+  stl_footprint.polygon_bounds_valid = true;
+
+  const auto make_wall_input = [&](double depth, double lat, double yaw_deg) {
+    const double yaw = yaw_deg * M_PI / 180.0;
+    maze_planner::ReactiveInput in = visible(0.0, 0.08);
+    in.footprint = stl_footprint;
+    in.wall_valid = true;
+    in.wall_outward = {-std::cos(yaw), -std::sin(yaw)};
+    const maze_planner::Point2 tangent(-in.wall_outward.y, in.wall_outward.x);
+    in.wall_marker = -depth * in.wall_outward + lat * tangent;
+    in.bearing = std::atan2(in.wall_marker.y, in.wall_marker.x);
+    in.target_front_distance = std::max(0.0, depth - stl_footprint.front);
+    return in;
+  };
+
+  // 1) depth=0.55m, 28 deg oblique, centered -> stops immediately without ALIGN spin.
+  auto centered = make_wall_input(0.55, 0.0, 28.0);
+  auto cmd_stop = maze_planner::reactiveVisualCommand(centered, p, 0, 1, false);
+  EXPECT_TRUE(cmd_stop.complete);
+  EXPECT_STREQ(cmd_stop.state, "COMPLETE");
+  EXPECT_DOUBLE_EQ(cmd_stop.v, 0.0);
+  EXPECT_DOUBLE_EQ(cmd_stop.w, 0.0);
+
+  // 2) depth=0.55m, 28 deg oblique, laterally outside finish box -> must not false-stop.
+  auto off_box = make_wall_input(0.55, 0.16, 28.0);
+  auto cmd_off = maze_planner::reactiveVisualCommand(off_box, p, 0, 1, false);
+  EXPECT_FALSE(cmd_off.complete);
+
+  // 3) Near box (depth=0.62m) at 28 deg (<= 35 deg) -> continues APPROACH without ALIGN spin.
+  auto near_oblique = make_wall_input(0.62, 0.05, 28.0);
+  near_oblique.bearing = 0.10;
+  auto cmd_near = maze_planner::reactiveVisualCommand(near_oblique, p, 0, 1, false);
+  EXPECT_STREQ(cmd_near.state, "APPROACH");
+  EXPECT_GT(cmd_near.v, 0.0);
+
+  // 4) Extreme yaw (38 deg > 35 deg) enters ALIGN and exits below 0.65 * 35 deg (22.75 deg).
+  auto too_steep = make_wall_input(0.62, 0.0, 38.0);
+  too_steep.bearing = 0.10;
+  EXPECT_STREQ(maze_planner::reactiveVisualCommand(too_steep, p, 0, 1, false).state, "ALIGN");
+  auto mid_align = make_wall_input(0.62, 0.0, 25.0);
+  mid_align.bearing = 0.10;
+  EXPECT_STREQ(maze_planner::reactiveVisualCommand(mid_align, p, 0, 1, true).state, "ALIGN");
+  auto exit_align = make_wall_input(0.62, 0.0, 21.0);
+  exit_align.bearing = 0.10;
+  EXPECT_STREQ(maze_planner::reactiveVisualCommand(exit_align, p, 0, 1, true).state, "APPROACH");
+
+  // 5) depth=1.20m, lat=0.50m -> steers directly toward box_center (depth 0.48m),
+  //    not the legacy wall-normal lead point (depth 0.66m..0.80m).
+  auto far_oblique = visible(std::atan2(0.50, 1.20), 0.02);
+  far_oblique.footprint = stl_footprint;
+  far_oblique.wall_valid = true;
+  far_oblique.wall_marker = {1.20, 0.50};
+  far_oblique.wall_outward = {-1.0, 0.0};
+  const double expected_box_bearing = std::atan2(0.50, 1.20 - 0.48);
+  const double steer_box = maze_planner::wallAlignedSteeringBearing(far_oblique, p);
+  EXPECT_NEAR(steer_box, expected_box_bearing, 1e-6);
+  auto legacy_p = p;
+  legacy_p.aim_finish_box_center = false;
+  const double steer_legacy = maze_planner::wallAlignedSteeringBearing(far_oblique, legacy_p);
+  EXPECT_LT(steer_box, steer_legacy - 0.10);
+
+  // 6) Livelock guard: inside depth <= 0.65m, steer_align that would violate max_parking_yaw_rad
+  //    yields BLOCKED so visual_handoff_manager can recover to move_base instead of oscillating.
+  auto conflict = make_wall_input(0.62, -0.35, -22.0);
+  conflict.bearing = 0.50;
+  auto cmd_conflict = maze_planner::reactiveVisualCommand(conflict, p, 0, 1, false);
+  EXPECT_STREQ(cmd_conflict.state, "BLOCKED");
+
+  // 7) Side-wall oblique handoff: straight-ahead front_clearance sees a side wall
+  //    at <0.65m, but steering curves cleanly away -> APPROACH continues; a real
+  //    obstacle along the curved arc still immediately returns BLOCKED.
+  auto corner_oblique = visible(-0.22, 0.02);
+  corner_oblique.footprint = stl_footprint;
+  corner_oblique.wall_valid = true;
+  // Robot at (5.791, 0.976, +37.4 deg) facing north-east toward marker (7.0, 1.18) with north wall y=1.60.
+  const double cyaw = 0.653587;
+  corner_oblique.wall_outward = maze_planner::rotate({-1.0, 0.0}, -cyaw);
+  corner_oblique.wall_marker = maze_planner::rotate({7.0 - 5.7907, 1.18 - 0.9765}, -cyaw);
+  corner_oblique.bearing = std::atan2(corner_oblique.wall_marker.y, corner_oblique.wall_marker.x);
+  corner_oblique.target_front_distance = 0.86;
+  corner_oblique.front_clearance = 0.49;
+  for (int i = 0; i <= 40; ++i) {
+    const double wx = 5.4 + 0.04 * i;
+    const auto pt = maze_planner::rotate({wx - 5.7907, 1.60 - 0.9765}, -cyaw);
+    corner_oblique.obstacles.push_back({pt.x, pt.y});
+  }
+  auto cmd_corner = maze_planner::reactiveVisualCommand(corner_oblique, p, 0, -1, false);
+  EXPECT_STREQ(cmd_corner.state, "APPROACH");
+  EXPECT_GT(cmd_corner.v, 0.0);
+  EXPECT_LT(cmd_corner.w, 0.0);
+
+  // Place a real obstacle directly on the curved approach path -> must BLOCK immediately.
+  corner_oblique.obstacles.push_back({0.75, -0.10});
+  auto cmd_corner_blocked = maze_planner::reactiveVisualCommand(corner_oblique, p, 0, -1, false);
+  EXPECT_STREQ(cmd_corner_blocked.state, "BLOCKED");
+  EXPECT_DOUBLE_EQ(cmd_corner_blocked.v, 0.0);
+}
+
 int main(int argc, char** argv) {
   testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();
