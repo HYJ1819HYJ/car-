@@ -25,6 +25,12 @@ public:
     pnh_.param<double>("vehicle_rear_x", vehicle_rear_x_, -0.1517);
     pnh_.param<double>("vehicle_half_width", vehicle_half_width_, 0.24);
     pnh_.param<double>("padding", padding_, 0.02);
+    pnh_.param<bool>("filter_isolated_rear_speckles", filter_isolated_rear_speckles_, true);
+    pnh_.param<double>("isolated_rear_speckle_max_range", isolated_rear_speckle_max_range_, 0.55);
+    pnh_.param<double>("isolated_rear_speckle_neighbor_diff", isolated_rear_speckle_neighbor_diff_, 0.15);
+    double isolated_rear_min_deg = 90.5;
+    pnh_.param<double>("isolated_rear_speckle_min_abs_deg", isolated_rear_min_deg, 90.5);
+    isolated_rear_speckle_min_abs_rad_ = isolated_rear_min_deg * M_PI / 180.0;
 
     double fixed_echo_bearing_deg = 0.0;
     const bool have_echo_bearing =
@@ -75,6 +81,28 @@ private:
            std::fabs(range - fixed_echo_range_) <= 0.01;
   }
 
+  bool isIsolatedRearSpeckle(const sensor_msgs::LaserScan& input, size_t i,
+                             double angle, double range) const {
+    if (!filter_isolated_rear_speckles_ || range > isolated_rear_speckle_max_range_) {
+      return false;
+    }
+    // Only filter dense lidar scans (~0.25 deg); never discard rays in coarse synthetic scans.
+    if (input.angle_increment <= 0.0 || input.angle_increment > 0.02 ||
+        i == 0 || i + 1 >= input.ranges.size()) {
+      return false;
+    }
+    if (std::fabs(std::remainder(angle, 2.0 * M_PI)) <= isolated_rear_speckle_min_abs_rad_) {
+      return false;
+    }
+    // Check raw neighbors so removing a calibrated self-echo never isolates a real neighbor.
+    const auto supported = [&](size_t j) {
+      const double nr = input.ranges[j];
+      return std::isfinite(nr) && nr > 0.0 &&
+             std::fabs(nr - range) <= isolated_rear_speckle_neighbor_diff_;
+    };
+    return !supported(i - 1) && !supported(i + 1);
+  }
+
   void scanCb(const sensor_msgs::LaserScan::ConstPtr& input) {
     sensor_msgs::LaserScan output = *input;
     sensor_msgs::LaserScan obstacle_output = *input;
@@ -92,7 +120,10 @@ private:
           stm32_bridge::SafetyPoint{x_base,y_base},
           stm32_bridge::SafetyPoint{0.0,0.0},0.0,footprint_);
 
-      if (!inside_robot && !matchesFixedSelfEcho(angle, range)) continue;
+      if (!inside_robot && !matchesFixedSelfEcho(angle, range) &&
+          !isIsolatedRearSpeckle(*input, i, angle, range)) {
+        continue;
+      }
       output.ranges[i] = std::numeric_limits<float>::infinity();
       // A chassis return means the ray was occluded, not that all space
       // behind it is free. Costmap inf_is_valid must not clear that shadow.
@@ -131,6 +162,10 @@ private:
   bool fixed_echo_enabled_{false};
   double fixed_echo_bearing_{0.0};
   double fixed_echo_range_{0.0};
+  bool filter_isolated_rear_speckles_{true};
+  double isolated_rear_speckle_max_range_{0.55};
+  double isolated_rear_speckle_neighbor_diff_{0.15};
+  double isolated_rear_speckle_min_abs_rad_{90.5 * M_PI / 180.0};
 };
 
 int main(int argc, char** argv) {

@@ -80,6 +80,43 @@ class ScanObservationContract(unittest.TestCase):
             for stream in (slam, obstacles):
                 self.assertAlmostEqual(stream.ranges[i], scan.ranges[i], places=6)
 
+    def test_isolated_rear_speckle_filtered_while_real_and_front_returns_kept(self):
+        scan = LaserScan()
+        scan.header.frame_id = 'laser'
+        scan.header.stamp = rospy.Time.now()
+        scan.angle_min = math.radians(115.0)
+        scan.angle_increment = math.radians(.25)
+        scan.angle_max = math.radians(117.25)
+        scan.range_min, scan.range_max = .10, 10.0
+        # idx 1: isolated rear speckle surrounded by inf (like attempt-10/11)
+        # idx 4: isolated rear speckle next to inf and distant wall (like attempt-12)
+        # idx 7,8: real 2-ray rear obstacle -> must be preserved
+        scan.ranges = [
+            float('inf'), .326, float('inf'),
+            float('inf'), .313, 3.076,
+            float('inf'), .326, .330, float('inf'),
+        ]
+        slam, obstacles = self.collect_scan_streams(scan)
+        for idx in (1, 4):
+            self.assertTrue(math.isinf(slam.ranges[idx]), f'rear speckle {idx} not cleared in slam')
+            self.assertTrue(math.isnan(obstacles.ranges[idx]), f'rear speckle {idx} must be NaN in obstacles')
+        for idx in (5, 7, 8):
+            for stream in (slam, obstacles):
+                self.assertAlmostEqual(stream.ranges[idx], scan.ranges[idx], places=6)
+
+        # Front isolated ray must NEVER be discarded.
+        front = LaserScan()
+        front.header.frame_id = 'laser'
+        front.header.stamp = rospy.Time.now()
+        front.angle_min = math.radians(9.75)
+        front.angle_increment = math.radians(.25)
+        front.angle_max = math.radians(10.25)
+        front.range_min, front.range_max = .10, 10.0
+        front.ranges = [float('inf'), .326, float('inf')]
+        f_slam, f_obs = self.collect_scan_streams(front)
+        for stream in (f_slam, f_obs):
+            self.assertAlmostEqual(stream.ranges[1], .326, places=6)
+
 
 if __name__ == '__main__':
     rospy.init_node('scan_observation_contract_test')

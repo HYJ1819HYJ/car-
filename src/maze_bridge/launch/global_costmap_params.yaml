@@ -13,10 +13,10 @@ global_costmap:
   always_send_full_costmap: true
 
   # 缩短外围软代价带，保留真实车身和整车扫掠检查。
-  # 0.40m从障碍栅格起算；不是车身外额外留40cm。
+  # 0.34m从障碍栅格起算（车体半宽0.24m + 10cm软梯度），避免窄通道被高代价填满。
   inflation_layer:
-    inflation_radius: 0.40
-    cost_scaling_factor: 5.0
+    inflation_radius: 0.34
+    cost_scaling_factor: 7.0
 
   plugins:
     - {name: static_layer, type: "costmap_2d::StaticLayer"}

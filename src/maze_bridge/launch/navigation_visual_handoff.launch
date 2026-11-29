@@ -18,8 +18,8 @@
   <!-- Some launch wrappers still pass the old upper bounds explicitly. -->
   <arg name="cruise_max_speed" value="$(eval min(0.60, float(arg('max_speed'))))"/>
   <arg name="cruise_max_turn" value="$(eval min(0.60, float(arg('max_turn'))))"/>
-  <arg name="approach_max_speed" default="0.35"/>
-  <arg name="approach_max_turn" default="0.40"/>
+  <arg name="approach_max_speed" default="0.60"/>
+  <arg name="approach_max_turn" default="0.60"/>
   <arg name="approach_slowdown_distance" default="2.20"/>
   <arg name="approach_full_slow_distance" default="1.35"/>
   <arg name="allow_controlled_reverse" default="true"/>
@@ -71,7 +71,8 @@
     <arg name="max_w" value="$(arg cruise_max_turn)"/>
     <arg name="navigation_allow_reverse" value="$(arg allow_controlled_reverse)"/>
     <arg name="safety_stop_distance" value="$(arg safety_stop_distance)"/>
-    <arg name="safety_slow_distance" value="0.60"/>
+    <arg name="safety_slow_distance" value="0.42"/>
+    <arg name="safety_prediction_time" value="0.40"/>
     <arg name="safety_collision_padding" value="0.03"/>
     <arg name="navigation_cmd_vel_topic" value="/handoff/cmd_vel_nav"/>
     <arg name="use_gimbal" value="true"/>

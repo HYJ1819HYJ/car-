@@ -49,11 +49,11 @@ TebLocalPlannerROS:
   footprint_model:
     type: polygon
     vertices: [[0.3483, 0.24], [0.3483, -0.24], [-0.1517, -0.24], [-0.1517, 0.24]]
-  # Prefer at least 5 cm outside the real body, with a weaker preference
-  # extending to 10 cm. These are optimization penalties, not guarantees.
-  min_obstacle_dist: 0.10
-  inflation_dist: 0.20
-  dynamic_obstacle_inflation_dist: 0.20
+  # Prefer at least 6 cm outside the real body, with a weaker preference
+  # extending to 12 cm. These are optimization penalties, not guarantees.
+  min_obstacle_dist: 0.06
+  inflation_dist: 0.12
+  dynamic_obstacle_inflation_dist: 0.12
   include_costmap_obstacles: true
   include_dynamic_obstacles: false
   costmap_obstacles_behind_robot_dist: 0.60
@@ -77,7 +77,7 @@ TebLocalPlannerROS:
   weight_kinematics_turning_radius: 1.0
   weight_optimaltime: 1.0
   weight_shortest_path: 0.0
-  weight_obstacle: 90.0
+  weight_obstacle: 50.0
   weight_inflation: 1.0
   # Allow a wider/smoother corner instead of pinning the body to via-points.
   weight_viapoint: 1.0
