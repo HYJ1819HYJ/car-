@@ -309,6 +309,18 @@ TEST(DirectReactive, ObliqueParkingStopsInsideFinishWithoutAlignSpin) {
   auto cmd_corner_blocked = maze_planner::reactiveVisualCommand(corner_oblique, p, 0, -1, false);
   EXPECT_STREQ(cmd_corner_blocked.state, "BLOCKED");
   EXPECT_DOUBLE_EQ(cmd_corner_blocked.v, 0.0);
+
+  // 8) Near-wall unrecoverable lateral offset (attempt-17: depth=0.56m, lat=0.26m)
+  //    immediately yields BLOCKED instead of creeping for 10s; recoverable lat=0.14m continues.
+  auto unrecoverable_lat = make_wall_input(0.56, 0.26, 24.0);
+  unrecoverable_lat.bearing = 0.08;
+  auto cmd_unrec = maze_planner::reactiveVisualCommand(unrecoverable_lat, p, 0, 1, false);
+  EXPECT_STREQ(cmd_unrec.state, "BLOCKED");
+  auto recoverable_lat = make_wall_input(0.56, 0.14, 24.0);
+  recoverable_lat.bearing = 0.08;
+  auto cmd_rec = maze_planner::reactiveVisualCommand(recoverable_lat, p, 0, 1, false);
+  EXPECT_STREQ(cmd_rec.state, "APPROACH");
+  EXPECT_GT(cmd_rec.v, 0.0);
 }
 
 int main(int argc, char** argv) {

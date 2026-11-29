@@ -348,4 +348,26 @@ inline bool shouldRefreshEntranceGoal(double robot_to_goal,
   return goal_shift >= distance_threshold || std::fabs(yaw_shift) >= angle_threshold;
 }
 
+// Allow a significantly closer, wall-anchored observation on the same wall
+// plane to refine a noisy long-range lock (e.g. a 6 m projection biased
+// tangentially beyond kAssociationRadius).
+inline bool canRefineSameWallTarget(bool locked_wall_valid,
+                                    const Point2& locked_pos,
+                                    const Point2& locked_outward,
+                                    double locked_range,
+                                    bool candidate_wall_valid,
+                                    const Point2& candidate_pos,
+                                    const Point2& candidate_outward,
+                                    double candidate_range) {
+  if (!locked_wall_valid || !candidate_wall_valid) return false;
+  if (!std::isfinite(locked_range) || !std::isfinite(candidate_range)) return false;
+  if (!(candidate_range < locked_range - 0.8)) return false;
+  if (dot(locked_outward, candidate_outward) < 0.92) return false;
+  const Point2 delta = candidate_pos - locked_pos;
+  const double normal_shift = std::fabs(dot(delta, locked_outward));
+  const Point2 tangent(-locked_outward.y, locked_outward.x);
+  const double tangent_shift = std::fabs(dot(delta, tangent));
+  return normal_shift <= 0.25 && tangent_shift <= 1.20;
+}
+
 }  // namespace maze_planner

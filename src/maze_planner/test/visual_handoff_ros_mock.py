@@ -59,10 +59,11 @@ proc = subprocess.Popen(['rosrun','maze_planner','visual_handoff_manager',
                          '__name:=visual_handoff_manager'])
 
 def run_phase(detected, obstacle=False, foreground_wall=False, wall_x=1.15,
-              area=.02, goal=False, duration=1.3, wall_angle=0.0, nav_state=None):
+              area=.02, goal=False, duration=1.3, wall_angle=0.0, nav_state=None,
+              bearing_override=None):
     start = time.monotonic()
     rate = rospy.Rate(20)
-    bearing = .40 if wall_angle else 0.0
+    bearing = bearing_override if bearing_override is not None else (.40 if wall_angle else 0.0)
     marker_x, marker_y = wall_x * math.cos(bearing), wall_x * math.sin(bearing)
     camera_bearing = math.atan2(marker_y, marker_x - .145)
     wall_depth = ((marker_x - .315)*math.cos(wall_angle) + marker_y*math.sin(wall_angle))
@@ -149,6 +150,11 @@ try:
         near_occluded = run_pose_phase(3.7, 0.8)
     elif oblique_case == 'oblique-moving':
         angle = math.radians(35)
+        # Close off-center pose (depth=0.70m, lat=0.58m -> marker=(0.909, 0.004) at bearing=0, wall_angle=35deg
+        # gives depth=0.909*cos35=0.745m, lat=0.909*sin35=0.521m > reachable(0.745)=0.305m) -> must NOT hand off!
+        too_wide = run_phase(True, obstacle=False, wall_x=0.90, wall_angle=angle,
+                             nav_state='APPROACH: navigating', duration=1.2,
+                             bearing_override=0.0)
         blocked = run_phase(True, obstacle=True, wall_x=1.45, wall_angle=angle,
                             nav_state='APPROACH: navigating', duration=1.5)
         clear = run_phase(True, obstacle=False, wall_x=1.45, wall_angle=angle,

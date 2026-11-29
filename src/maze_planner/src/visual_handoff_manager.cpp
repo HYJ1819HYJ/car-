@@ -61,6 +61,9 @@ class VisualHandoffManager {
     pnh_.param<bool>("handoff_aim_box_center", handoff_aim_box_center_, false);
     pnh_.param<double>("handoff_box_center_depth", handoff_box_center_depth_, .48);
     handoff_box_center_depth_ = std::max(0.0, handoff_box_center_depth_);
+    double handoff_max_cone_deg = 35.0;
+    pnh_.param<double>("handoff_max_cone_deg", handoff_max_cone_deg, 35.0);
+    handoff_max_cone_rad_ = std::max(0.0, std::min(60.0, handoff_max_cone_deg)) * M_PI / 180.0;
     required_clear_scans_ = std::max(1, required_clear_scans_);
     max_target_range_ = std::max(.5, max_target_range_);
     range_absolute_tolerance_ = std::max(0.0, range_absolute_tolerance_);
@@ -320,12 +323,21 @@ class VisualHandoffManager {
     }
     const double range = maze_planner::norm(wall.marker);
     const double yaw = std::abs(maze_planner::parkingYaw(wall));
+    const double eff_max_lateral = handoff_aim_box_center_
+        ? maze_planner::reachableHandoffLateral(
+              depth, max_handoff_lateral_, handoff_box_center_depth_, handoff_max_cone_rad_)
+        : max_handoff_lateral_;
+    const double eff_entrance_lateral = handoff_aim_box_center_
+        ? maze_planner::reachableHandoffLateral(
+              depth, entrance_max_handoff_lateral_, handoff_box_center_depth_,
+              handoff_max_cone_rad_)
+        : entrance_max_handoff_lateral_;
     const bool close_and_aligned = range <= max_handoff_distance_ &&
-        lateral <= max_handoff_lateral_ && (!competition_mode_ || yaw <= max_handoff_yaw_rad_);
+        lateral <= eff_max_lateral && (!competition_mode_ || yaw <= max_handoff_yaw_rad_);
     const bool arrived = nav_state_.find("APPROACH: entrance reached") == 0;
     const bool waited = !nav_wait_since_.isZero() && (now - nav_wait_since_).toSec() >= 1.5;
     const bool entrance_or_stalled_close = (arrived || waited) && depth <= 1.15 &&
-        range <= max_handoff_distance_ && lateral <= entrance_max_handoff_lateral_ &&
+        range <= max_handoff_distance_ && lateral <= eff_entrance_lateral &&
         (!competition_mode_ || yaw <= entrance_max_handoff_yaw_rad_);
     std::ostringstream geometry;
     geometry << " (norm=" << range << ", depth=" << depth << ", lat=" << lateral
@@ -428,6 +440,7 @@ class VisualHandoffManager {
   bool auto_start_{false}, competition_mode_{false};
   bool handoff_aim_box_center_{false};
   double handoff_box_center_depth_{.48};
+  double handoff_max_cone_rad_{35.0 * M_PI / 180.0};
   bool have_observation_{false}, have_camera_info_{false};
   int required_clear_scans_{3}, clear_scans_{0};
   double max_handoff_distance_{1.30};

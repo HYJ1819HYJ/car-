@@ -226,6 +226,18 @@ inline ReactiveCommand reactiveVisualCommand(const ReactiveInput& input,
     result.state = "BLOCKED";
     return result;
   }
+  if (p.terminal_only && p.aim_finish_box_center && input.wall_valid &&
+      wall_depth <= 0.58) {
+    const double wall_lateral = std::abs(
+        dot(input.wall_marker, {-input.wall_outward.y, input.wall_outward.x}));
+    const double remaining_depth = std::max(0.0, wall_depth - p.metric_stop_depth_min);
+    const double max_reachable_lat =
+        0.16 + remaining_depth * std::tan(std::min(p.max_parking_yaw_rad, 60.0 * M_PI / 180.0));
+    if (wall_lateral > max_reachable_lat) {
+      result.state = "BLOCKED";
+      return result;
+    }
+  }
   if (input.wall_valid)
     drive_speed = std::min(drive_speed, std::max(.06, (wall_depth - p.metric_stop_depth_min) * 1.1));
 

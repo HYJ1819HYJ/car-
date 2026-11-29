@@ -674,12 +674,20 @@ class BlueGoalNavigator {
                                   std::atan2(current.y, current.x))) <= .25;
   }
 
+  bool canRefineLockedTarget(const TargetEstimate& estimate) const {
+    return target_locked_ && maze_planner::canRefineSameWallTarget(
+        locked_target_.wall_valid, lockedTargetPoint(), locked_target_.outward,
+        locked_target_.range, estimate.wall_valid, {estimate.x, estimate.y},
+        estimate.outward, estimate.range);
+  }
+
   void addEstimate(const TargetEstimate& estimate, const maze_planner::Point2& robot = {}) {
     const maze_planner::Point2 point(estimate.x, estimate.y);
     if (competition_mode_ && target_locked_ &&
         maze_planner::norm(point - lockedTargetPoint()) >
             maze_planner::FinishTargetVerification::kAssociationRadius &&
-        !canAnchorLockedTarget(estimate, robot)) return;
+        !canAnchorLockedTarget(estimate, robot) &&
+        !canRefineLockedTarget(estimate)) return;
     if (!estimates_.empty() && estimate.stamp <= estimates_.back().stamp) return;
     if (competition_mode_ && target_locked_) verification_.seen(estimate.stamp);
     target_pose_valid_ = true;
@@ -1282,18 +1290,24 @@ class BlueGoalNavigator {
         const double shift = maze_planner::norm(
             maze_planner::Point2(stable.x, stable.y) - lockedTargetPoint());
         const bool nearby = shift <= maze_planner::FinishTargetVerification::kAssociationRadius;
-        if (canAnchorLockedTarget(stable, robot) ||
+        const bool anchor_upgrade = canAnchorLockedTarget(stable, robot);
+        const bool wall_refine = !nearby && canRefineLockedTarget(stable);
+        if (anchor_upgrade || wall_refine ||
             (nearby && (stable.wall_valid || !locked_target_.wall_valid))) {
-          if (stable.wall_valid && !locked_target_.wall_valid) {
-            ROS_INFO("Blue target anchored to wall at (%.2f, %.2f), shifted %.2f m",
-                     stable.x, stable.y, shift);
+          if (anchor_upgrade || wall_refine) {
+            ROS_INFO("Blue target %s at (%.2f, %.2f), shifted %.2f m (range %.2f -> %.2f m)",
+                     anchor_upgrade ? "anchored to wall" : "refined on wall",
+                     stable.x, stable.y, shift, locked_target_.range, stable.range);
             rejected_entrances_.clear();
             verification_.reset();
             verification_.seen(estimates_.back().stamp);
             entrance_unavailable_since_ = ros::Time();
-            if (!nearby && goal_active_ && goal_kind_ == GoalKind::APPROACH) {
-              // The current entrance still refers to the old optical position.
-              move_base_.cancelGoal();
+            last_approach_update_ = ros::Time();
+            if (!nearby && goal_active_ && goal_kind_ == GoalKind::APPROACH &&
+                (anchor_upgrade || move_base_.getState().isDone())) {
+              // Cancel only on optical->wall anchor; if already done at the old
+              // entrance, clear goal_active_ so runEntrance sends the refined goal.
+              if (anchor_upgrade && !move_base_.getState().isDone()) move_base_.cancelGoal();
               goal_active_ = false;
               goal_kind_ = GoalKind::NONE;
             }

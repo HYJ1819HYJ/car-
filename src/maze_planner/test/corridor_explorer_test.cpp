@@ -234,6 +234,36 @@ TEST(FinishEntrance, EntranceGoalRefreshHysteresisByDistance) {
   EXPECT_TRUE(maze_planner::shouldRefreshEntranceGoal(0.8, 0.05, M_PI / 25.0, false, 0.25));
 }
 
+TEST(FinishEntrance, SameWallCloserObservationRefinesNoisyFarLock) {
+  const maze_planner::Point2 locked_pos(3.59, -5.19);
+  const maze_planner::Point2 south_outward(0.0, 1.0);
+
+  // Significantly closer observation on the same wall (attempt-17: 5.9m -> 3.1m, +0.69m east).
+  EXPECT_TRUE(maze_planner::canRefineSameWallTarget(
+      true, locked_pos, south_outward, 5.9,
+      true, {4.28, -5.17}, south_outward, 3.1));
+
+  // Not significantly closer (<0.8m improvement) -> reject to prevent far-range churn.
+  EXPECT_FALSE(maze_planner::canRefineSameWallTarget(
+      true, locked_pos, south_outward, 5.9,
+      true, {4.28, -5.17}, south_outward, 5.4));
+
+  // Perpendicular wall (e.g. ghost target on east wall vs real target on north wall) -> reject.
+  EXPECT_FALSE(maze_planner::canRefineSameWallTarget(
+      true, locked_pos, south_outward, 5.9,
+      true, {4.28, -5.17}, {-1.0, 0.0}, 2.5));
+
+  // Parallel wall in a different corridor (normal offset > 0.25m) -> reject.
+  EXPECT_FALSE(maze_planner::canRefineSameWallTarget(
+      true, locked_pos, south_outward, 5.9,
+      true, {4.10, -4.50}, south_outward, 2.5));
+
+  // Too far along the wall (> 1.20m) -> reject.
+  EXPECT_FALSE(maze_planner::canRefineSameWallTarget(
+      true, locked_pos, south_outward, 5.9,
+      true, {5.10, -5.17}, south_outward, 2.5));
+}
+
 int main(int argc, char** argv) {
   testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();

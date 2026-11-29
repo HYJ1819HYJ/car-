@@ -110,6 +110,21 @@ TEST(ApproachVelocityLimits, InterpolatesAndFallsBackToNearSpeed) {
   expect_limits(4.5, .35, .40, 0.0);
 }
 
+TEST(HandoffCorridor, ReachableHandoffLateralClampsCloseWideOffsets) {
+  const double cone = 35.0 * M_PI / 180.0;
+  // Far oblique approach (depth=1.52m) keeps full 0.65m limit.
+  EXPECT_DOUBLE_EQ(maze_planner::reachableHandoffLateral(1.52, 0.65, 0.48, cone), 0.65);
+  // Close off-center poses (attempt-17: depth=0.70m, lat=0.58m; depth=0.91m, lat=0.71m) are clamped.
+  const double limit_70 = maze_planner::reachableHandoffLateral(0.70, 0.65, 0.48, cone);
+  EXPECT_NEAR(limit_70, 0.12 + 0.22 * std::tan(cone), 1e-6);
+  EXPECT_LT(limit_70, 0.30);
+  const double limit_91 = maze_planner::reachableHandoffLateral(0.91, 0.75, 0.48, cone);
+  EXPECT_NEAR(limit_91, 0.12 + 0.43 * std::tan(cone), 1e-6);
+  EXPECT_LT(limit_91, 0.45);
+  // At or inside box center depth, only in-box lateral slack remains.
+  EXPECT_DOUBLE_EQ(maze_planner::reachableHandoffLateral(0.48, 0.65, 0.48, cone), 0.12);
+}
+
 int main(int argc, char** argv) {
   testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();

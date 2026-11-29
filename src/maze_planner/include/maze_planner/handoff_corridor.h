@@ -27,6 +27,20 @@ inline void approachVelocityLimits(double target_distance,
   *max_w += alpha * std::max(0.0, cruise_w - approach_w);
 }
 
+// Maximum lateral offset that can still reach the 0.80 m finish box (center at
+// box_center_depth, ~0.12 m lateral slack) within max_cone_rad of the wall
+// normal. Prevents close-range handoffs with an unrecoverable lateral offset.
+inline double reachableHandoffLateral(double depth,
+                                      double configured_limit,
+                                      double box_center_depth,
+                                      double max_cone_rad) {
+  if (!(max_cone_rad > 0.0) || !std::isfinite(depth)) return configured_limit;
+  const double clamped_cone = std::min(max_cone_rad, 60.0 * M_PI / 180.0);
+  const double forward_margin = std::max(0.0, depth - box_center_depth);
+  const double reachable = forward_margin * std::tan(clamped_cone) + 0.12;
+  return std::min(configured_limit, reachable);
+}
+
 struct HandoffCorridorParameters {
   double laser_x{0.315};
   double laser_y{0.0};
