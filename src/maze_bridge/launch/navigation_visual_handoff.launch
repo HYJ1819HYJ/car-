@@ -13,19 +13,19 @@
   <arg name="camera_device" default="/dev/video4"/>
   <arg name="camera_info_url" default=""/>
   <arg name="lidar_self_echo_config" default=""/>
-  <arg name="max_speed" default="0.60"/>
-  <arg name="max_turn" default="0.60"/>
+  <arg name="max_speed" default="0.70"/>
+  <arg name="max_turn" default="0.70"/>
   <!-- Some launch wrappers still pass the old upper bounds explicitly. -->
-  <arg name="cruise_max_speed" value="$(eval min(0.60, float(arg('max_speed'))))"/>
-  <arg name="cruise_max_turn" value="$(eval min(0.60, float(arg('max_turn'))))"/>
-  <arg name="approach_max_speed" default="0.60"/>
-  <arg name="approach_max_turn" default="0.60"/>
+  <arg name="cruise_max_speed" value="$(eval min(0.70, float(arg('max_speed'))))"/>
+  <arg name="cruise_max_turn" value="$(eval min(0.70, float(arg('max_turn'))))"/>
+  <arg name="approach_max_speed" default="0.70"/>
+  <arg name="approach_max_turn" default="0.70"/>
   <arg name="approach_slowdown_distance" default="2.20"/>
   <arg name="approach_full_slow_distance" default="1.35"/>
   <arg name="allow_controlled_reverse" default="true"/>
   <arg name="fallback_hfov_deg" default="75.0"/>
   <arg name="camera_pitch_offset" default="-0.056"/>
-  <arg name="visual_max_speed" default="0.45"/>
+  <arg name="visual_max_speed" default="0.55"/>
   <arg name="visual_max_turn" default="0.50"/>
   <arg name="stop_ratio" default="0.16"/>
   <arg name="facing_tolerance_deg" default="5.0"/>
@@ -78,7 +78,7 @@
     <arg name="max_w" value="$(arg cruise_max_turn)"/>
     <arg name="navigation_allow_reverse" value="$(arg allow_controlled_reverse)"/>
     <arg name="safety_stop_distance" value="$(arg safety_stop_distance)"/>
-    <arg name="safety_slow_distance" value="0.42"/>
+    <arg name="safety_slow_distance" value="0.46"/>
     <arg name="safety_prediction_time" value="0.40"/>
     <arg name="safety_collision_padding" value="0.03"/>
     <arg name="navigation_cmd_vel_topic" value="/handoff/cmd_vel_nav"/>
