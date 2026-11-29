@@ -159,9 +159,14 @@ class VisualHandoffManager {
       const double age = (now - stamp).toSec();
       return !stamp.isZero() && stamp >= race_start_ && age >= 0.0 && age <= max_age;
     };
+    const auto since_start = [&](const ros::Time& stamp) {
+      return !stamp.isZero() && stamp >= race_start_ && stamp <= now;
+    };
     if (fresh(last_target_range_time_, 1.0)) return last_target_range_;
-    if (fresh(robot_pose_received_, 1.5) && fresh(approach_goal_received_, 1.5) &&
-        fresh(robot_pose_.header.stamp, 1.5) && fresh(approach_goal_.header.stamp, 1.5) &&
+    // /blue_target/approach_goal is only republished when the entrance moves;
+    // keep using the current race's approach goal as long as robot pose is fresh.
+    if (fresh(robot_pose_received_, 1.5) && fresh(robot_pose_.header.stamp, 1.5) &&
+        since_start(approach_goal_received_) && since_start(approach_goal_.header.stamp) &&
         !approach_goal_.header.frame_id.empty() &&
         approach_goal_.header.frame_id == robot_pose_.header.frame_id) {
       const auto& robot = robot_pose_.pose.position;

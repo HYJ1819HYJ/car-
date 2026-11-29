@@ -361,12 +361,17 @@
       <param name="odom_frame_id" value="odom"/>
       <param name="global_frame_id" value="map"/>
       <param name="use_map_topic" value="true"/>
-      <param name="min_particles" value="300"/>
-      <param name="max_particles" value="1000"/>
-      <param name="kld_err" value="0.05"/>
+      <param name="odom_model_type" value="diff-corrected"/>
+      <param name="odom_alpha1" value="0.5"/>
+      <param name="odom_alpha2" value="0.3"/>
+      <param name="odom_alpha3" value="0.3"/>
+      <param name="odom_alpha4" value="0.3"/>
+      <param name="min_particles" value="500"/>
+      <param name="max_particles" value="2500"/>
+      <param name="kld_err" value="0.02"/>
       <param name="update_min_d" value="0.02"/>
       <param name="update_min_a" value="0.02"/>
-      <param name="resample_interval" value="1"/>
+      <param name="resample_interval" value="2"/>
       <param name="transform_tolerance" value="0.3"/>
       <param name="recovery_alpha_slow" value="0.0"/>
       <param name="recovery_alpha_fast" value="0.0"/>
@@ -380,9 +385,11 @@
       <param name="laser_max_range" value="10.0"/>
       <param name="laser_model_type" value="likelihood_field"/>
       <param name="laser_likelihood_max_dist" value="2.0"/>
-      <!-- Narrow passages need centimeter-scale wall alignment. -->
-      <param name="laser_max_beams" value="120"/>
-      <param name="laser_sigma_hit" value="0.05"/>
+      <!-- Avoid particle collapse on turning slip while keeping wall alignment sharp. -->
+      <param name="laser_max_beams" value="60"/>
+      <param name="laser_sigma_hit" value="0.08"/>
+      <param name="laser_z_hit" value="0.9"/>
+      <param name="laser_z_rand" value="0.1"/>
       <param name="force_update_after_initialpose" value="true"/>
     </node>
     <!-- Localization must be able to converge before a blocked robot moves. -->

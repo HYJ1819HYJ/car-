@@ -7,7 +7,8 @@ import sys
 import time
 
 import rospy
-from geometry_msgs.msg import Twist
+from geometry_msgs.msg import PoseStamped, Twist
+from move_base_msgs.msg import MoveBaseActionFeedback
 from sensor_msgs.msg import JointState, LaserScan
 from std_msgs.msg import Bool, String
 from stm32_bridge.msg import BlueTargetObservation
@@ -16,7 +17,7 @@ if os.environ.get('ROS_MASTER_URI') != 'http://127.0.0.1:11329':
     raise SystemExit('This mock only runs on isolated ROS master port 11329')
 rospy.init_node('visual_handoff_offline_mock')
 oblique_case = sys.argv[1] if len(sys.argv) > 1 else None
-if oblique_case not in (None, 'oblique-entrance', 'oblique-stalled'):
+if oblique_case not in (None, 'oblique-entrance', 'oblique-stalled', 'occluded-approach'):
     raise SystemExit(f'Unknown handoff test case: {oblique_case}')
 rospy.set_param('/visual_handoff_manager/auto_start', True)
 rospy.set_param('/visual_handoff_manager/competition_mode', bool(oblique_case))
@@ -28,6 +29,8 @@ scan_pub = rospy.Publisher('/scan', LaserScan, queue_size=2)
 joint_pub = rospy.Publisher('/gimbal/joint_states', JointState, queue_size=2)
 nav_pub = rospy.Publisher('/handoff/cmd_vel_nav', Twist, queue_size=2)
 nav_state_pub = rospy.Publisher('/handoff/nav_state', String, queue_size=2, latch=True)
+feedback_pub = rospy.Publisher('/move_base/feedback', MoveBaseActionFeedback, queue_size=2)
+approach_goal_pub = rospy.Publisher('/blue_target/approach_goal', PoseStamped, queue_size=2, latch=True)
 visual_pub = rospy.Publisher('/handoff/cmd_vel_visual', Twist, queue_size=2)
 visual_goal_pub = rospy.Publisher('/handoff/visual_goal_reached', Bool, queue_size=2)
 commands, states, nav_enable, visual_enable, goals = [], [], [], [], []
@@ -98,7 +101,37 @@ def run_phase(detected, obstacle=False, foreground_wall=False, wall_x=1.15,
     return start, time.monotonic()
 
 try:
-    if oblique_case:
+    if oblique_case == 'occluded-approach':
+        # Wait briefly for manager startup so goal stamp >= race_start_.
+        time.sleep(0.4)
+        goal_msg = PoseStamped()
+        goal_msg.header.stamp = rospy.Time.now()
+        goal_msg.header.frame_id = 'map'
+        goal_msg.pose.position.x = 4.0
+        goal_msg.pose.orientation.w = 1.0
+        approach_goal_pub.publish(goal_msg)
+        nav_state_pub.publish('APPROACH: navigating to blue-marker entrance')
+
+        def run_pose_phase(robot_x, duration):
+            start = time.monotonic()
+            rate = rospy.Rate(20)
+            while time.monotonic() - start < duration and not rospy.is_shutdown():
+                fb = MoveBaseActionFeedback()
+                fb.feedback.base_position.header.stamp = rospy.Time.now()
+                fb.feedback.base_position.header.frame_id = 'map'
+                fb.feedback.base_position.pose.position.x = robot_x
+                fb.feedback.base_position.pose.orientation.w = 1.0
+                feedback_pub.publish(fb)
+                nav = Twist()
+                nav.linear.x, nav.angular.z = .60, .60
+                nav_pub.publish(nav)
+                rate.sleep()
+            return start, time.monotonic()
+
+        # Exceed the old 1.5s expiration without republishing approach_goal or target obs.
+        far_occluded = run_pose_phase(0.0, 2.2)
+        near_occluded = run_pose_phase(3.7, 0.8)
+    elif oblique_case:
         angle = math.radians(35)
         moving = run_phase(True, wall_angle=angle, nav_state='APPROACH: navigating')
         stationary_state = ('APPROACH: entrance reached' if oblique_case == 'oblique-entrance'
@@ -127,6 +160,17 @@ finally:
 
 def output(interval):
     return [(v,w) for t,v,w in commands if interval[0]+.3 < t < interval[1]]
+
+if oblique_case == 'occluded-approach':
+    late_far = [(v, w) for t, v, w in commands if far_occluded[0] + 1.8 < t < far_occluded[1]]
+    near_cmds = output(near_occluded)
+    assert late_far and all(abs(v - .60) < 1e-6 and abs(w - .60) < 1e-6 for v, w in late_far), \
+        f'Far occluded APPROACH was throttled after >1.8s: {late_far[-5:]}'
+    assert near_cmds and any(abs(v - .35) < 1e-6 and abs(w - .35) < 1e-6 for v, w in near_cmds), \
+        f'Near occluded APPROACH did not slow down smoothly: {near_cmds[-5:]}'
+    print('PASS: occluded APPROACH keeps cruise speed past 1.5s and slows down near approach_goal')
+    rospy.signal_shutdown('occluded approach handoff mock complete')
+    sys.exit(0)
 
 if oblique_case:
     assert not any(enabled and t < clear[0] for t, enabled in visual_enable), 'Switched with moving base or obstacle'
