@@ -19,6 +19,21 @@ inline bool keepFrontLimitedRotation(double& v, double w) {
   return true;
 }
 
+// When very close to a front wall (where front_slow would crush w by >70%),
+// shed tiny forward creep on a clearly turn-dominated command so the vehicle
+// rotates in place at full safe angular rate (still checked by trajectoryBlocked).
+inline bool keepCloseWallTurnInPlace(double front_clearance,
+                                     double stop_distance,
+                                     double& v,
+                                     double w) {
+  if (!std::isfinite(front_clearance) || front_clearance > stop_distance + 0.10)
+    return false;
+  if (v <= 1e-3 || v > 0.12 || std::abs(w) < 0.25 || std::abs(w) < 2.5 * v)
+    return false;
+  v = 0.0;
+  return true;
+}
+
 inline void stopBlockedTrajectory(bool turn_only_safe, double& v, double& w) {
   v = 0.0;
   if (!turn_only_safe) w = 0.0;

@@ -42,6 +42,30 @@ TEST(SafetyGeometry, FrontLimitedRotationKeepsYawAndChecksTheOriginalSweep) {
   EXPECT_FALSE(stm32_bridge::keepFrontLimitedRotation(v,w));
 }
 
+TEST(SafetyGeometry, CloseWallTurnInPlacePreservesYawAndLeavesMidRangeArcsIntact) {
+  // Very close to east wall (fd=0.16m <= 0.12+0.10) with turn-dominated TEB command
+  // (attempt-22: v=0.09, w=-0.36): sheds tiny creep so rotation is not crushed by front_slow.
+  double v = 0.09, w = -0.36;
+  EXPECT_TRUE(stm32_bridge::keepCloseWallTurnInPlace(0.16, 0.12, v, w));
+  EXPECT_DOUBLE_EQ(v, 0.0);
+  EXPECT_DOUBLE_EQ(w, -0.36);
+
+  // Mid-range clearance (fd=0.30m > 0.22m): keeps curvature-preserving front_slow intact.
+  v = 0.09;
+  EXPECT_FALSE(stm32_bridge::keepCloseWallTurnInPlace(0.30, 0.12, v, w));
+  EXPECT_DOUBLE_EQ(v, 0.09);
+
+  // Forward-dominated or gentle steering (e.g. terminal visual landing v=0.10, w=0.12): untouched.
+  v = 0.10;
+  EXPECT_FALSE(stm32_bridge::keepCloseWallTurnInPlace(0.16, 0.12, v, 0.12));
+  EXPECT_DOUBLE_EQ(v, 0.10);
+
+  // Faster curved approach (v=0.20, w=-0.60): untouched.
+  v = 0.20;
+  EXPECT_FALSE(stm32_bridge::keepCloseWallTurnInPlace(0.16, 0.12, v, -0.60));
+  EXPECT_DOUBLE_EQ(v, 0.20);
+}
+
 TEST(SafetyGeometry, ControlledReverseKeepsCurvatureAndStopsOnSideRearCollision) {
   double v = -.30, w = .60;
   ASSERT_TRUE(stm32_bridge::limitReverseSpeed(.15,v,w));

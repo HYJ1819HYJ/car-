@@ -1482,11 +1482,9 @@ class BlueGoalNavigator {
           planner_collision_padding_, &robot, robot_yaw, verification_.needsAlternateView(),
           &map_, true)) {
       if (entrance_max_oblique_rad_ > 0.0) {
-        const double candidate_yaw =
-            maze_planner::obliqueEntranceYaw(wall, robot, entrance_max_oblique_rad_);
-        if (grid.footprintClear(entrance, candidate_yaw, footprint_, planner_collision_padding_)) {
-          yaw = candidate_yaw;
-        }
+        yaw = maze_planner::selectClearObliqueEntranceYaw(
+            grid, wall, entrance, robot, entrance_max_oblique_rad_,
+            footprint_, planner_collision_padding_);
       }
       entrance_unavailable_since_ = ros::Time();
       last_approach_update_ = now;

@@ -55,6 +55,7 @@ class DirectVisualController {
     params_.align_exit_yaw_rad =
         std::max(0.0, std::min(90.0, align_exit_yaw_deg)) * M_PI / 180.0;
     pnh_.param<double>("finish_box_margin", params_.finish_box_margin, 0.02);
+    pnh_.param<double>("min_finish_box_coverage", params_.min_finish_box_coverage, 1.0);
     pnh_.param<bool>("aim_finish_box_center", params_.aim_finish_box_center, false);
     pnh_.param<double>("finish_box_center_depth", params_.finish_box_center_depth, 0.48);
     pnh_.param<double>("scan_timeout", scan_timeout_, 0.5);
@@ -68,6 +69,8 @@ class DirectVisualController {
     params_.stop_bearing = std::max(0.0, std::min(M_PI, params_.stop_bearing));
     params_.lookahead_time = std::max(0.1, params_.lookahead_time);
     params_.finish_box_margin = std::max(0.0, std::min(0.35, params_.finish_box_margin));
+    params_.min_finish_box_coverage =
+        std::max(0.50, std::min(1.0, params_.min_finish_box_coverage));
     params_.finish_box_center_depth = std::max(0.0, params_.finish_box_center_depth);
 
     // The exact same STL polygon is loaded into the serial bridge below.

@@ -264,6 +264,49 @@ TEST(FinishEntrance, SameWallCloserObservationRefinesNoisyFarLock) {
       true, {5.10, -5.17}, south_outward, 2.5));
 }
 
+TEST(FinishEntrance, GradedObliqueEntranceYawStepsDownNearSideWall) {
+  auto map = room();
+  // Create a room with south wall at y=1.85m (cell y=37) and place an east side wall
+  // close enough that a full 35 deg oblique rotation at entrance clips it, while a
+  // smaller stepped-down oblique angle (0.7x or 0.4x) remains collision-free.
+  for (int y = 20; y < 80; ++y)
+    for (int x = 20; x < 120; ++x)
+      map.data[y * map.info.width + x] = 0;
+  // South wall at y < 20 (world y=1.00), east wall at x >= 100 (world x=5.00).
+  for (int y = 0; y < 100; ++y)
+    for (int x = 100; x < 160; ++x)
+      map.data[y * map.info.width + x] = 100;
+  const maze_planner::CorridorGrid grid(map);
+  const maze_planner::WallObservation wall{{4.65, 1.00}, {0.0, 1.0}};
+  const double normal_yaw = maze_planner::parkingYaw(wall);  // -pi/2
+  const double max_oblique = 35.0 * M_PI / 180.0;
+  const maze_planner::Point2 robot(3.0, 2.5);
+
+  // Pick an entrance x close to east wall x=5.00 so normal_yaw (-90 deg) and 0.4x
+  // oblique are clear, while full 35 deg oblique swings the front-left corner into x=5.00.
+  maze_planner::Point2 tight_entrance(4.67, 1.80);
+  // Adjust slightly until 1.0x fails and 0.4x succeeds, proving step-down behavior.
+  bool found = false;
+  for (double ex = 4.55; ex <= 4.74; ex += 0.01) {
+    const maze_planner::Point2 cand(ex, 1.80);
+    const double yaw_full = maze_planner::obliqueEntranceYaw(wall, robot, max_oblique);
+    const double yaw_step = maze_planner::obliqueEntranceYaw(wall, robot, 0.4 * max_oblique);
+    if (!grid.footprintClear(cand, yaw_full, rectangle, 0.025) &&
+        grid.footprintClear(cand, yaw_step, rectangle, 0.025)) {
+      tight_entrance = cand;
+      found = true;
+      break;
+    }
+  }
+  ASSERT_TRUE(found);
+  const double chosen = maze_planner::selectClearObliqueEntranceYaw(
+      grid, wall, tight_entrance, robot, max_oblique, rectangle, 0.025);
+  const double delta = std::atan2(std::sin(chosen - normal_yaw), std::cos(chosen - normal_yaw));
+  EXPECT_TRUE(grid.footprintClear(tight_entrance, chosen, rectangle, 0.025));
+  EXPECT_GT(delta, 10.0 * M_PI / 180.0);
+  EXPECT_LT(delta, max_oblique - 1e-3);
+}
+
 int main(int argc, char** argv) {
   testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();

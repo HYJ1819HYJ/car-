@@ -60,6 +60,32 @@ TEST(WallParking, ChecksEveryFootprintVertexInSquare) {
   EXPECT_FALSE(maze_planner::footprintInsideFinish(wall, Point2(-.56, .20), 0, footprint));
 }
 
+TEST(WallParking, FinishCoverageComputesExactPolygonAreaFraction) {
+  WallObservation wall;
+  wall.marker = Point2(0, 0);
+  wall.outward = Point2(-1, 0);
+  // 0.50m x 0.49m axis-aligned rectangle centered at x in [-0.1517, +0.3483], y in [-0.245, +0.245].
+  const std::vector<Point2> footprint = {
+      Point2(.3483, .245), Point2(.3483, -.245),
+      Point2(-.1517, -.245), Point2(-.1517, .245)};
+
+  // Fully inside [0, 0.80] x [-0.40, +0.40].
+  EXPECT_NEAR(maze_planner::footprintFinishCoverage(wall, Point2(-.56, 0.0), 0.0, footprint),
+              1.0, 1e-6);
+
+  // Shifted laterally by +0.28m: y in [0.035, 0.525], clipped to y <= 0.40 => width 0.365 / 0.49.
+  EXPECT_NEAR(maze_planner::footprintFinishCoverage(wall, Point2(-.56, 0.28), 0.0, footprint),
+              (0.40 - (0.28 - 0.245)) / 0.49, 1e-6);
+
+  // Shifted longitudinally back to depth=0.75m: x_wall in [0.4017, 0.9017], clipped at 0.80 => 0.3983 / 0.50.
+  EXPECT_NEAR(maze_planner::footprintFinishCoverage(wall, Point2(-.75, 0.0), 0.0, footprint),
+              (0.80 - (0.75 - 0.3483)) / 0.50, 1e-6);
+
+  // Completely outside finish square.
+  EXPECT_DOUBLE_EQ(maze_planner::footprintFinishCoverage(wall, Point2(-1.50, 0.0), 0.0, footprint),
+                   0.0);
+}
+
 int main(int argc, char** argv) {
   testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();

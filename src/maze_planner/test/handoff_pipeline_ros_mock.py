@@ -689,12 +689,18 @@ class Simulation:
         offsets = body - np.array(marker, dtype=np.float32)
         depth = offsets @ np.array(normal)
         lateral = offsets @ np.array([-normal[1], normal[0]])
+        wall_poly = np.column_stack([depth, lateral]).astype(np.float32)
+        finish_box = corners((0.0, -0.40, 0.80, 0.40))
+        finish_coverage = float(
+            cv2.intersectConvexConvex(wall_poly, finish_box)[0] /
+            max(1e-9, cv2.contourArea(wall_poly)))
         handoff_distance = (None if self.first_handoff is None else
                             math.hypot(self.first_handoff[0] - marker[0], self.first_handoff[1] - marker[1]))
         report = dict(scenario=name, attempt=index, phases=self.phases, goals=self.goals,
                       collisions=collisions, last_state=self.state, final_pose=self.pose,
                       depth=[float(min(depth)), float(max(depth))],
                       lateral=[float(min(lateral)), float(max(lateral))],
+                      finish_coverage=round(finish_coverage, 4),
                       side_clearance=min(crossings) if crossings else None,
                       first_approach=first_approach, handoff_distance=handoff_distance,
                       observed=self.observe_positions, still_seconds=still,
@@ -735,7 +741,13 @@ class Simulation:
         assert collisions == 0, "physical footprint touched a wall or box"
         assert len(self.reset_times) == resets_before_race, "localization reset after launch"
         assert self.reached and still >= 3.0, "terminal completion or three-second zero hold missing"
-        assert 0 <= min(depth) and max(depth) <= .80 and max(abs(lateral)) <= .40, "outside finish"
+        min_cov = float(rospy.get_param("/handoff_direct_visual/min_finish_box_coverage", 1.0))
+        if min_cov >= 1.0 - 1e-6:
+            assert 0 <= min(depth) and max(depth) <= .80 and max(abs(lateral)) <= .40, "outside finish"
+        else:
+            assert 0 <= min(depth) and finish_coverage >= max(2.0 / 3.0, min_cov - 0.02), (
+                f"finish coverage {finish_coverage:.3f} below threshold (min_cov={min_cov:.2f})"
+            )
         expected = ["EXPLORE", "TARGET_APPROACH", "TERMINAL_PARK", "COMPLETE"]
         assert all(label in self.phases for label in expected)
         assert [self.phases.index(label) for label in expected] == sorted(

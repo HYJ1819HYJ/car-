@@ -327,6 +327,25 @@ inline double obliqueEntranceYaw(const WallObservation& wall,
                     std::cos(normal_yaw + clamped));
 }
 
+// Pick the largest collision-free oblique entrance yaw biased toward robot ->
+// wall.marker, stepping down through (1.0, 0.7, 0.4) of max_oblique_rad before
+// falling back to parkingYaw(wall).
+inline double selectClearObliqueEntranceYaw(const CorridorGrid& grid,
+                                            const WallObservation& wall,
+                                            const Point2& entrance,
+                                            const Point2& robot,
+                                            double max_oblique_rad,
+                                            const std::vector<Point2>& footprint,
+                                            double padding = 0.0) {
+  const double normal_yaw = parkingYaw(wall);
+  if (!(max_oblique_rad > 0.0) || !std::isfinite(max_oblique_rad)) return normal_yaw;
+  for (double scale : {1.0, 0.7, 0.4}) {
+    const double candidate = obliqueEntranceYaw(wall, robot, scale * max_oblique_rad);
+    if (grid.footprintClear(entrance, candidate, footprint, padding)) return candidate;
+  }
+  return normal_yaw;
+}
+
 // Distance-tiered hysteresis for refreshing an active finish-entrance goal.
 inline bool shouldRefreshEntranceGoal(double robot_to_goal,
                                       double goal_shift,

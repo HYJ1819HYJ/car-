@@ -321,6 +321,44 @@ TEST(DirectReactive, ObliqueParkingStopsInsideFinishWithoutAlignSpin) {
   auto cmd_rec = maze_planner::reactiveVisualCommand(recoverable_lat, p, 0, 1, false);
   EXPECT_STREQ(cmd_rec.state, "APPROACH");
   EXPECT_GT(cmd_rec.v, 0.0);
+
+  // 9) Relaxed 75%-coverage mode (matching >= 2/3 rule with safety buffer):
+  //    - attempt-30 stuck pose (d=0.464, lat=-0.157, yaw=-17.8 deg) and oblique pre-ALIGN
+  //      pose (d=0.65, lat=-0.24, yaw=-40 deg) both complete immediately without retrying;
+  //    - far-off lateral pose (< 75% coverage) still does not false-stop, and when pinned
+  //      at front_clearance <= 0.14m yields BLOCKED instead of freezing in APPROACH.
+  auto relaxed_p = p;
+  relaxed_p.max_parking_yaw_rad = 45.0 * M_PI / 180.0;
+  relaxed_p.align_exit_yaw_rad = 35.0 * M_PI / 180.0;
+  relaxed_p.finish_box_margin = 0.01;
+  relaxed_p.min_finish_box_coverage = 0.75;
+  relaxed_p.metric_stop_depth_min = 0.42;
+  relaxed_p.metric_stop_depth_max = 0.66;
+
+  auto att30_stuck = make_wall_input(0.464, -0.157, -17.8);
+  att30_stuck.front_clearance = 0.123;
+  EXPECT_TRUE(maze_planner::reactiveVisualCommand(att30_stuck, relaxed_p, 0, 1, false).complete);
+
+  auto pre_align_oblique = make_wall_input(0.65, -0.24, -40.0);
+  EXPECT_TRUE(
+      maze_planner::reactiveVisualCommand(pre_align_oblique, relaxed_p, 0, 1, false).complete);
+
+  auto too_far_off = make_wall_input(0.55, 0.38, 0.0);
+  too_far_off.bearing = 0.05;
+  EXPECT_FALSE(maze_planner::parkingStopReached(too_far_off, relaxed_p));
+
+  auto pinned_far_off = make_wall_input(0.48, 0.38, 0.0);
+  pinned_far_off.bearing = 0.05;
+  pinned_far_off.front_clearance = 0.13;
+  EXPECT_STREQ(
+      maze_planner::reactiveVisualCommand(pinned_far_off, relaxed_p, 0, 1, false).state,
+      "BLOCKED");
+
+  // Strict mode (coverage=1.0) also exits dead zone when pinned at wall (attempt-28/30).
+  auto strict_pinned = make_wall_input(0.47, -0.135, -14.7);
+  strict_pinned.bearing = 0.05;
+  strict_pinned.front_clearance = 0.13;
+  EXPECT_STREQ(maze_planner::reactiveVisualCommand(strict_pinned, p, 0, 1, false).state, "BLOCKED");
 }
 
 int main(int argc, char** argv) {

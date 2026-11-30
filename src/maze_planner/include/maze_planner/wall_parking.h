@@ -152,4 +152,84 @@ inline bool footprintInsideFinish(const WallObservation& wall,
   return true;
 }
 
+inline double polygonArea(const std::vector<Point2>& poly) {
+  if (poly.size() < 3) return 0.0;
+  double sum = 0.0;
+  for (std::size_t i = 0; i < poly.size(); ++i) {
+    const Point2& a = poly[i];
+    const Point2& b = poly[(i + 1) % poly.size()];
+    sum += a.x * b.y - b.x * a.y;
+  }
+  return 0.5 * std::fabs(sum);
+}
+
+template <typename KeepFn, typename IntersectFn>
+inline std::vector<Point2> clipPolygonHalfPlane(const std::vector<Point2>& poly,
+                                                KeepFn keep,
+                                                IntersectFn intersect) {
+  std::vector<Point2> out;
+  if (poly.empty()) return out;
+  out.reserve(poly.size() + 1);
+  for (std::size_t i = 0; i < poly.size(); ++i) {
+    const Point2& a = poly[i];
+    const Point2& b = poly[(i + 1) % poly.size()];
+    const bool ka = keep(a);
+    const bool kb = keep(b);
+    if (ka && kb) {
+      out.push_back(b);
+    } else if (ka && !kb) {
+      out.push_back(intersect(a, b));
+    } else if (!ka && kb) {
+      out.push_back(intersect(a, b));
+      out.push_back(b);
+    }
+  }
+  return out;
+}
+
+// Exact fraction [0, 1] of the convex vehicle footprint area inside the finish
+// square [margin, size - margin] x [-(size/2 - margin), +(size/2 - margin)].
+inline double footprintFinishCoverage(const WallObservation& wall,
+                                      const Point2& robot, double yaw,
+                                      const std::vector<Point2>& footprint,
+                                      double size = 0.8, double margin = 0.0) {
+  if (footprint.size() < 3 || size <= 2.0 * margin) return 0.0;
+  const Point2 tangent(-wall.outward.y, wall.outward.x);
+  std::vector<Point2> poly;
+  poly.reserve(footprint.size());
+  for (const Point2& vertex : footprint) {
+    const Point2 delta = robot + rotate(vertex, yaw) - wall.marker;
+    poly.emplace_back(dot(delta, wall.outward), dot(delta, tangent));
+  }
+  const double total_area = polygonArea(poly);
+  if (!(total_area > 1e-9)) return 0.0;
+
+  const double d_min = margin;
+  const double d_max = size - margin;
+  const double l_max = 0.5 * size - margin;
+  auto lerp_x = [](const Point2& a, const Point2& b, double x) {
+    const double dx = b.x - a.x;
+    const double t = std::fabs(dx) > 1e-12 ? (x - a.x) / dx : 0.0;
+    return Point2(x, a.y + t * (b.y - a.y));
+  };
+  auto lerp_y = [](const Point2& a, const Point2& b, double y) {
+    const double dy = b.y - a.y;
+    const double t = std::fabs(dy) > 1e-12 ? (y - a.y) / dy : 0.0;
+    return Point2(a.x + t * (b.x - a.x), y);
+  };
+  poly = clipPolygonHalfPlane(
+      poly, [&](const Point2& p) { return p.x >= d_min; },
+      [&](const Point2& a, const Point2& b) { return lerp_x(a, b, d_min); });
+  poly = clipPolygonHalfPlane(
+      poly, [&](const Point2& p) { return p.x <= d_max; },
+      [&](const Point2& a, const Point2& b) { return lerp_x(a, b, d_max); });
+  poly = clipPolygonHalfPlane(
+      poly, [&](const Point2& p) { return p.y >= -l_max; },
+      [&](const Point2& a, const Point2& b) { return lerp_y(a, b, -l_max); });
+  poly = clipPolygonHalfPlane(
+      poly, [&](const Point2& p) { return p.y <= l_max; },
+      [&](const Point2& a, const Point2& b) { return lerp_y(a, b, l_max); });
+  return std::max(0.0, std::min(1.0, polygonArea(poly) / total_area));
+}
+
 }  // namespace maze_planner

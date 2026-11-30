@@ -29,10 +29,10 @@ TebLocalPlannerROS:
   max_vel_x: 0.50
   max_vel_x_backwards: 0.15
   max_vel_y: 0.0
-  max_vel_theta: 0.90
-  acc_lim_x: 0.80
+  max_vel_theta: 1.00
+  acc_lim_x: 1.00
   acc_lim_y: 0.0
-  acc_lim_theta: 1.25
+  acc_lim_theta: 1.80
   min_turning_radius: 0.0
   wheelbase: 0.0
   cmd_angle_instead_rotvel: false
@@ -75,7 +75,7 @@ TebLocalPlannerROS:
   weight_kinematics_nh: 1000.0
   weight_kinematics_forward_drive: 40.0
   weight_kinematics_turning_radius: 1.0
-  weight_optimaltime: 2.5
+  weight_optimaltime: 3.0
   weight_shortest_path: 0.0
   weight_obstacle: 50.0
   weight_inflation: 1.0
