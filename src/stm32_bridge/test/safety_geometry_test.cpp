@@ -44,10 +44,14 @@ TEST(SafetyGeometry, FrontLimitedRotationKeepsYawAndChecksTheOriginalSweep) {
   EXPECT_FALSE(stm32_bridge::keepFrontLimitedRotation(.55, .12, .45, v, w));
   EXPECT_DOUBLE_EQ(v, .01);
 
-  // Mid-range clearance (0.30m > stop+0.10) with larger creep: keeps curvature-preserving slow.
+  // Mid-range clearance (0.30m) with a turn-dominated creep: the proportional
+  // slowdown would put |w| in the 0.30 rad/s stiction band, so keep the turn
+  // rate and stop translating instead of crawling almost straight.
   v = .09;
-  EXPECT_FALSE(stm32_bridge::keepFrontLimitedRotation(.30, .12, .45, v, -.36));
-  EXPECT_DOUBLE_EQ(v, .09);
+  w = -.36;
+  EXPECT_TRUE(stm32_bridge::keepFrontLimitedRotation(.30, .12, .45, v, w));
+  EXPECT_DOUBLE_EQ(v, 0.0);
+  EXPECT_DOUBLE_EQ(w, -.36);
 
   // Very close to a wall (0.16m <= stop+0.10) with turn-dominated command: sheds creep.
   v = .09;
@@ -82,12 +86,35 @@ TEST(SafetyGeometry, FrontLimitedRotationKeepsYawAndChecksTheOriginalSweep) {
   EXPECT_DOUBLE_EQ(v, 0.0);
   EXPECT_DOUBLE_EQ(w, -.60);
 
-  // Gentle curve near a wall: |w| < 1.2*v, so the proportional guard stays in charge.
+  // Pinched nose with only a moderate turn command: rotating out of the corner
+  // must stay possible, otherwise the emergency stop latches the car in place.
+  v = .23;
+  w = .29;
+  EXPECT_TRUE(stm32_bridge::keepFrontLimitedRotation(.108, .12, .45, v, w));
+  EXPECT_DOUBLE_EQ(v, 0.0);
+  EXPECT_DOUBLE_EQ(w, .29);
+
+  // Gentle curve near a wall: |w| < 0.6*v, so the proportional guard stays in charge.
   v = .35;
-  w = -.30;
+  w = -.15;
   EXPECT_FALSE(stm32_bridge::keepFrontLimitedRotation(.16, .12, .45, v, w));
   EXPECT_DOUBLE_EQ(v, .35);
+  EXPECT_DOUBLE_EQ(w, -.15);
+
+  // Turn-dominated curve at mid speed: the slowdown would land inside the
+  // stiction band (0.036 rad/s here), so the arc becomes pure rotation.
+  v = .35;
+  w = -.30;
+  EXPECT_TRUE(stm32_bridge::keepFrontLimitedRotation(.16, .12, .45, v, w));
+  EXPECT_DOUBLE_EQ(v, 0.0);
   EXPECT_DOUBLE_EQ(w, -.30);
+
+  // Near the outer edge of the slow band the curvature-preserving slowdown is kept.
+  v = .35;
+  w = -.60;
+  EXPECT_FALSE(stm32_bridge::keepFrontLimitedRotation(.44, .12, .45, v, w));
+  EXPECT_DOUBLE_EQ(v, .35);
+  EXPECT_DOUBLE_EQ(w, -.60);
 
   // Straight terminal landing: forward motion is preserved.
   v = .10;

@@ -37,10 +37,30 @@ inline bool keepFrontLimitedRotation(double front_clearance,
   const bool close_wall_turn =
       front_clearance <= stop_distance + 0.10 &&
       v <= 0.12 && std::abs(w) >= 0.25 && std::abs(w) >= 2.5 * v;
+  // Pinched nose against a wall: the proportional gate drives both v and w
+  // towards zero and the caller's autonomous emergency stop then latches w=0,
+  // so the car can no longer rotate out of the corner it entered. A turn that
+  // already dominates the creep is kept as pure rotation; the caller still
+  // validates the (0, w) sweep with the complete footprint.
   const bool deadlocked_wall_turn =
       front_clearance <= stop_distance + 0.06 &&
-      std::abs(w) >= 0.35 && std::abs(w) >= 1.2 * v && slowed_w < 0.15;
-  if (tiny_creep_rotation || close_wall_turn || deadlocked_wall_turn) {
+      std::abs(w) >= 0.20 && std::abs(w) >= 0.8 * v && slowed_w < 0.15;
+  // The proportional slowdown above multiplies v and w by the same factor so
+  // the arc keeps its curvature, but inside the slow band it can push |w|
+  // below the chassis stiction threshold (measured ~0.30 rad/s). There the
+  // car crawls almost straight for seconds against a wall it could simply
+  // rotate away from. Keep the heading rate and stop translating instead; the
+  // caller still sweeps the complete footprint for the (0, w) rotation and
+  // zeroes the command when that rotation is not clear.
+  const double kStictionTurnRate = 0.30;
+  const double kMinUsefulTurnRate = 0.20;
+  const bool turn_dominated =
+      v <= 0.60 && std::abs(w) >= kMinUsefulTurnRate && std::abs(w) >= 0.6 * v;
+  const bool rotation_deadband =
+      turn_dominated && slowed_w < kStictionTurnRate &&
+      front_clearance > stop_distance + 0.02;
+  if (tiny_creep_rotation || close_wall_turn || deadlocked_wall_turn ||
+      rotation_deadband) {
     v = 0.0;
     return true;
   }
@@ -107,8 +127,10 @@ inline double squaredDistanceToSegment(const SafetyPoint& p,
 }
 
 // Front/rear clearance must start at the actual outline at this lateral
-// position, rather than the rectangular envelope's furthest nose. Clamp only
-// the narrow safety corridor outside the body's lateral bounds to its edge.
+// position, rather than the rectangular envelope's furthest nose. The body
+// interval is the polygon's own extent at |y| (clamped into the outline), so a
+// corner that sits beside the tapered nose is not measured against the nose's
+// full length. The envelope is only the fallback when no polygon is loaded.
 inline void longitudinalBodyLimits(const SafetyFootprint& footprint, double y,
                                    double* rear, double* front) {
   *rear=footprint.rear; *front=footprint.front;
@@ -117,6 +139,7 @@ inline void longitudinalBodyLimits(const SafetyFootprint& footprint, double y,
   for (const auto& p:footprint.vertices) {ymin=std::min(ymin,p.y);ymax=std::max(ymax,p.y);}
   y=std::max(ymin,std::min(ymax,y));
   bool found=false;
+  double rear_lim=0.0,front_lim=0.0;
   for (size_t i=0;i<footprint.vertices.size();++i) {
     const auto& a=footprint.vertices[i];
     const auto& b=footprint.vertices[(i+1)%footprint.vertices.size()];
@@ -124,9 +147,12 @@ inline void longitudinalBodyLimits(const SafetyFootprint& footprint, double y,
     double lo,hi;
     if (std::fabs(a.y-b.y)<1e-10) {lo=std::min(a.x,b.x);hi=std::max(a.x,b.x);}
     else {lo=hi=a.x+(b.x-a.x)*std::max(0.,std::min(1.,(y-a.y)/(b.y-a.y)));}
-    if (!found) {*rear=lo;*front=hi;found=true;}
-    else {*rear=std::min(*rear,lo);*front=std::max(*front,hi);}
+    if (!found) {rear_lim=lo;front_lim=hi;found=true;}
+    else {rear_lim=std::min(rear_lim,lo);front_lim=std::max(front_lim,hi);}
   }
+  // Report the polygon's own boundary: the envelope only applies when no
+  // outline is loaded, otherwise the rounded nose would be truncated.
+  if (found) { *rear=rear_lim; *front=front_lim; }
 }
 
 inline SafetyPoint integrateTwist(const double v, const double w,

@@ -454,3 +454,138 @@ TEST(FootprintSearch, PaddingEscapeClearsLongNarrowSlotForward) {
   EXPECT_NEAR(out.back().x, goal.x, 0.06);
   EXPECT_NEAR(out.back().y, goal.y, 0.06);
 }
+
+TEST(FootprintSearch, RecoversFromPaddingContactInsideObliqueSlot) {
+  auto map = freeMap();
+  const double yaw = -67.0 * M_PI / 180.0;
+  const double ux = std::cos(yaw), uy = std::sin(yaw);
+  // Same 0.62 m oblique slot as the acceptance case: two boxes meet the outer
+  // walls, so the only way through is the slot itself.
+  for (unsigned int y = 0; y < map.getSizeInCellsY(); ++y) {
+    for (unsigned int x = 0; x < map.getSizeInCellsX(); ++x) {
+      double wx, wy;
+      map.mapToWorld(x, y, wx, wy);
+      const double along = ux * wx + uy * wy;
+      const double across = -uy * wx + ux * wy;
+      if (std::abs(across) >= 0.90 ||
+          (std::abs(along) <= 0.90 && std::abs(across) >= 0.31)) {
+        map.setCost(x, y, costmap_2d::LETHAL_OBSTACLE);
+      }
+    }
+  }
+  auto outline = body();
+  for (auto& point : outline) point.y = std::copysign(0.245, point.y);
+  Config cfg;
+  cfg.replan_compute_ms = 200.0;
+  cfg.collision_padding = 0.02;
+  cfg.allow_start_padding_escape = true;
+  // The robot is already inside the slot and just rotated enough that the bare
+  // outline is still legal while the 2 cm padding band touches a slot wall.
+  Pose start{0, 0, 0};
+  bool found = false;
+  for (double along = -0.45; !found && along >= -0.80; along -= 0.05) {
+    for (double error = 0.22; !found && error >= 0.06; error -= 0.005) {
+      for (int side = 1; side >= -1 && !found; side -= 2) {
+        const Pose candidate{along * ux, along * uy, yaw + side * error};
+        if (poseFree(candidate, map, outline, 0.0) &&
+            !poseFree(candidate, map, outline, cfg.collision_padding)) {
+          start = candidate;
+          found = true;
+        }
+      }
+    }
+  }
+  ASSERT_TRUE(found);
+  const Pose goal{1.30 * ux, 1.30 * uy, yaw};
+  std::vector<Pose> out;
+  const auto t0 = std::chrono::steady_clock::now();
+  ASSERT_TRUE(footprintReplan(start, goal, map, outline, cfg, out));
+  const double ms =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  EXPECT_LT(ms, 150.0);
+  // The unpadded route stays collision free for its whole length, including the
+  // short escape out of the padding band.
+  EXPECT_TRUE(pathFree(out, map, outline, 0.0));
+  size_t last_contact = 0;
+  for (size_t i = 0; i < out.size(); ++i)
+    if (!poseFree(out[i], map, outline, cfg.collision_padding)) last_contact = i;
+  std::vector<Pose> cleared(out.begin() + last_contact + 1, out.end());
+  ASSERT_FALSE(cleared.empty());
+  Pose bad{0,0,0};
+  const bool cleared_ok = pathFree(cleared, map, outline, cfg.collision_padding, &bad);
+  EXPECT_TRUE(cleared_ok) << "n=" << out.size() << " last_contact=" << last_contact
+                          << " bad=" << bad.x << "," << bad.y << "," << bad.yaw
+                          << " start=" << start.x << "," << start.y << "," << start.yaw
+                          << " cells=" << collisionCells(bad, map, outline, cfg.collision_padding);
+  EXPECT_NEAR(out.back().x, goal.x, 0.06);
+  EXPECT_NEAR(out.back().y, goal.y, 0.06);
+}
+
+namespace {
+std::vector<Pose> tangentPolyline(std::initializer_list<Pose> points) {
+  std::vector<Pose> path(points);
+  for (size_t i = 0; i + 1 < path.size(); ++i) {
+    path[i].yaw = std::atan2(path[i + 1].y - path[i].y, path[i + 1].x - path[i].x);
+  }
+  if (path.size() > 1) path.back().yaw = path[path.size() - 2].yaw;
+  return path;
+}
+std::vector<Pose> straightPath(const Pose& start, const Pose& goal) {
+  const int n = std::max(2, static_cast<int>(std::ceil(std::hypot(goal.x - start.x, goal.y - start.y) / 0.05)));
+  std::vector<Pose> path;
+  for (int i = 0; i <= n; ++i) {
+    const double t = static_cast<double>(i) / n;
+    path.push_back({start.x + t * (goal.x - start.x), start.y + t * (goal.y - start.y),
+                    std::atan2(goal.y - start.y, goal.x - start.x)});
+  }
+  path.front().yaw = start.yaw;
+  path.back().yaw = goal.yaw;
+  return path;
+}
+}
+
+TEST(Homotopy, RetainsCollisionFreePreviousBranchAgainstNearEqualDetour) {
+  auto map = freeMap();
+  const Pose start{0, 0, 0}, goal{2, 0, 0};
+  const auto upper = tangentPolyline({{0, 0, 0}, {0.5, 0.9, 0}, {1.5, 0.9, 0}, {2, 0, 0}});
+  const auto lower = tangentPolyline({{0, 0, 0}, {0.5, -0.9, 0}, {1.5, -0.9, 0}, {2, 0, 0}});
+  Config cfg;
+  ASSERT_TRUE(pathFree(upper, map, body(), cfg.collision_padding));
+  ASSERT_TRUE(pathFree(lower, map, body(), cfg.collision_padding));
+  std::vector<Pose> retained;
+  ASSERT_TRUE(preferPreviousHomotopy(start, goal, upper, goal, lower, map, body(), cfg, retained));
+  ASSERT_GE(retained.size(), 2u);
+  EXPECT_TRUE(pathFree(retained, map, body(), cfg.collision_padding));
+  EXPECT_NEAR(retained.front().x, start.x, 1e-9);
+  EXPECT_NEAR(retained.back().x, goal.x, 1e-9);
+  // The retained route is the still-safe upper branch, not the fresh lower one.
+  double upper_clear = 0, lower_clear = 0;
+  for (const auto& p : retained) upper_clear = std::max(upper_clear, p.y);
+  for (const auto& p : lower) lower_clear = std::max(lower_clear, -p.y);
+  EXPECT_GT(upper_clear, 0.5);
+  EXPECT_GT(lower_clear, 0.5);
+
+  // A genuinely shorter (>=25%) route wins immediately and ends the hysteresis.
+  const auto direct = straightPath(start, goal);
+  std::vector<Pose> switched;
+  EXPECT_FALSE(preferPreviousHomotopy(start, goal, upper, goal, direct, map, body(), cfg, switched));
+}
+
+TEST(Homotopy, SwitchesImmediatelyWhenPreviousBranchBlockedByNewObstacle) {
+  auto map = freeMap();
+  const Pose start{0, 0, 0}, goal{2, 0, 0};
+  const auto upper = tangentPolyline({{0, 0, 0}, {0.5, 0.9, 0}, {1.5, 0.9, 0}, {2, 0, 0}});
+  const auto lower = tangentPolyline({{0, 0, 0}, {0.5, -0.9, 0}, {1.5, -0.9, 0}, {2, 0, 0}});
+  Config cfg;
+  ASSERT_TRUE(pathFree(upper, map, body(), cfg.collision_padding));
+  for (double x = 0.85; x <= 1.15; x += 0.05) {
+    unsigned int mx, my;
+    ASSERT_TRUE(map.worldToMap(x, 0.9, mx, my));
+    map.setCost(mx, my, costmap_2d::LETHAL_OBSTACLE);
+  }
+  ASSERT_FALSE(pathFree(upper, map, body(), cfg.collision_padding));
+  std::vector<Pose> retained;
+  EXPECT_FALSE(preferPreviousHomotopy(start, goal, upper, goal, lower, map, body(), cfg, retained));
+  std::vector<Pose> suffix;
+  EXPECT_FALSE(previousPlanSuffix(start, goal, upper, goal, map, body(), cfg, suffix));
+}

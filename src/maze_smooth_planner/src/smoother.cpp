@@ -62,6 +62,35 @@ double lineDeviation(const Pose& p,const Pose& a,const Pose& b) {
   double t=den>1e-12?std::max(0.,std::min(1.,((p.x-a.x)*dx+(p.y-a.y)*dy)/den)):0.;
   return std::hypot(p.x-a.x-t*dx,p.y-a.y-t*dy);
 }
+double pathLength(const std::vector<Pose>& path) {
+  double length=0;
+  for(size_t i=1;i<path.size();++i)length+=distance(path[i-1],path[i]);
+  return length;
+}
+Pose pointAtLength(const std::vector<Pose>& path,double target) {
+  if(path.empty())return {0,0,0};
+  double travelled=0;
+  for(size_t i=1;i<path.size();++i){
+    const double segment=distance(path[i-1],path[i]);
+    if(segment>1e-9 && travelled+segment>=target)
+      return blend(path[i-1],path[i],(target-travelled)/segment);
+    travelled+=segment;
+  }
+  return path.back();
+}
+double tangentAtLength(const std::vector<Pose>& path,double target) {
+  double travelled=0;
+  for(size_t i=1;i<path.size();++i){
+    const double dx=path[i].x-path[i-1].x,dy=path[i].y-path[i-1].y,segment=std::hypot(dx,dy);
+    if(segment>1e-9 && travelled+segment>=target)return std::atan2(dy,dx);
+    travelled+=segment;
+  }
+  for(size_t i=path.size();i>1;--i){
+    const double dx=path[i-1].x-path[i-2].x,dy=path[i-1].y-path[i-2].y;
+    if(std::hypot(dx,dy)>1e-9)return std::atan2(dy,dx);
+  }
+  return 0;
+}
 }
 int collisionCells(const Pose& pose,const costmap_2d::Costmap2D& map,
                    const std::vector<geometry_msgs::Point>& body,double padding, bool count_all) {
@@ -105,6 +134,63 @@ bool pathFree(const std::vector<Pose>& path,const costmap_2d::Costmap2D& map,
     int n=std::max(1,static_cast<int>(std::ceil(sweep/(map.getResolution()/2))));
     for(int j=1;j<=n;++j){auto p=blend(path[i-1],path[i],double(j)/n);if(!poseFree(p,map,body,padding)){if(failed_pose)*failed_pose=p;return false;}}
   }
+  return true;
+}
+bool previousPlanSuffix(const Pose& start,const Pose& goal,
+                        const std::vector<Pose>& previous_plan,const Pose& previous_goal,
+                        const costmap_2d::Costmap2D& map,
+                        const std::vector<geometry_msgs::Point>& body,const Config& cfg,
+                        std::vector<Pose>& suffix_out) {
+  suffix_out.clear();
+  if(previous_plan.size()<2 || !std::isfinite(start.x+start.y+start.yaw) ||
+     !std::isfinite(goal.x+goal.y+goal.yaw)) return false;
+  // A moved goal invalidates the old plan; never keep a stale destination.
+  if(distance(goal,previous_goal)>0.45)return false;
+  size_t nearest=0;double nearest_distance=std::numeric_limits<double>::infinity();
+  for(size_t i=0;i<previous_plan.size();++i){
+    const double d=distance(start,previous_plan[i]);
+    if(d<nearest_distance){nearest_distance=d;nearest=i;}
+  }
+  // The robot must still be on the old plan, with a usable remainder ahead.
+  if(nearest_distance>0.45 || nearest+1>=previous_plan.size())return false;
+  std::vector<Pose> suffix{start};
+  for(size_t i=nearest;i<previous_plan.size();++i){
+    if(distance(start,previous_plan[i])<=0.05)continue;
+    if(distance(suffix.back(),previous_plan[i])<=1e-5)continue;
+    suffix.push_back(previous_plan[i]);
+  }
+  if(suffix.size()<2)return false;
+  if(distance(suffix.back(),goal)<=0.45)suffix.back()=goal;
+  else suffix.push_back(goal);
+  suffix.front()=start;suffix.back()=goal;
+  // Hard safety gate: any new dynamic obstacle on the old branch rejects it
+  // immediately, so the caller falls through to the fresh candidate plan.
+  if(!pathFree(suffix,map,body,cfg.collision_padding))return false;
+  suffix_out=std::move(suffix);
+  return true;
+}
+bool preferPreviousHomotopy(const Pose& start,const Pose& goal,
+                            const std::vector<Pose>& previous_plan,const Pose& previous_goal,
+                            const std::vector<Pose>& candidate_plan,
+                            const costmap_2d::Costmap2D& map,
+                            const std::vector<geometry_msgs::Point>& body,const Config& cfg,
+                            std::vector<Pose>& retained_out) {
+  retained_out.clear();
+  if(candidate_plan.size()<2)return false;
+  if(!previousPlanSuffix(start,goal,previous_plan,previous_goal,map,body,cfg,retained_out))
+    return false;
+  const double previous_length=pathLength(retained_out);
+  const double candidate_length=pathLength(candidate_plan);
+  if(previous_length<=1e-9 || candidate_length<=1e-9){retained_out.clear();return false;}
+  const double mid_diff=distance(pointAtLength(retained_out,0.5*previous_length),
+                                 pointAtLength(candidate_plan,0.5*candidate_length));
+  const double dir_diff=std::abs(wrap(tangentAtLength(retained_out,0.6)-
+                                      tangentAtLength(candidate_plan,0.6)));
+  // Same homotopy (a mere refinement of the same detour): trust the fresh plan.
+  if(mid_diff<0.55 && dir_diff<0.70){retained_out.clear();return false;}
+  // Different branch: flip only for a clear win; otherwise the old, still-safe
+  // branch is retained to stop 180-degree left/right branch flipping.
+  if(candidate_length<0.75*previous_length){retained_out.clear();return false;}
   return true;
 }
 bool pathFreeOrPaddingEscape(const std::vector<Pose>& path,const costmap_2d::Costmap2D& map,

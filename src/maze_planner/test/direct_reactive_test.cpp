@@ -76,6 +76,102 @@ TEST(DirectReactive, KeepsFinalYawAlignmentUntilLowerThreshold) {
   EXPECT_STREQ(maze_planner::reactiveVisualCommand(input, p, 0, 1, true).state, "APPROACH");
 }
 
+TEST(DirectReactive, NearWallGoodYawKeepsApproachingInsteadOfAligning) {
+  maze_planner::ReactiveParameters p;
+  p.terminal_only = true;
+  p.turn_before_drive = .10;  // A ~6 deg residual bearing already counts as large.
+  auto input = visible(.12, .06);
+  input.wall_valid = true;
+  // Robot faces +x; the wall normal points back at it, so body yaw is on normal.
+  input.wall_outward = {-1.0, 0.0};
+  const auto set_pose = [&](double depth, double lateral) {
+    input.wall_marker = {depth, lateral};
+    input.bearing = std::atan2(lateral, depth);
+  };
+  // Wall inside the parking band and body yaw on the normal: the old policy
+  // spun in place here (v == 0) because the near-field bearing was large.
+  set_pose(.64, .06);  // Inside the band, above the 0.63 m stop window.
+  const auto in_band = maze_planner::reactiveVisualCommand(input, p, 0, 1);
+  EXPECT_STREQ(in_band.state, "APPROACH");
+  EXPECT_GT(in_band.v, 0.0);
+  // The R5 regression pose: 0.67 m from the wall (0.32 m front) still in motion.
+  set_pose(.67, .18);
+  const auto just_outside_old_band =
+      maze_planner::reactiveVisualCommand(input, p, 0, 1);
+  EXPECT_STREQ(just_outside_old_band.state, "APPROACH");
+  EXPECT_GT(just_outside_old_band.v, 0.0);
+  // 0.85 m: the R4 pose that used to brake and spin for ~1 s.
+  set_pose(.85, .18);
+  const auto mid_band = maze_planner::reactiveVisualCommand(input, p, 0, 1);
+  EXPECT_STREQ(mid_band.state, "APPROACH");
+  EXPECT_GT(mid_band.v, 0.0);
+  // A genuinely large bearing (> 60 deg) still aligns even inside the zone.
+  set_pose(.75, .60);
+  const auto steep_in_zone = maze_planner::reactiveVisualCommand(input, p, 0, 1);
+  EXPECT_STREQ(steep_in_zone.state, "ALIGN");
+  EXPECT_DOUBLE_EQ(steep_in_zone.v, 0.0);
+  // 1.30 m (the R2 handoff depth): still inside the widened parking zone, so
+  // the same moderate bearing drives on instead of braking into an ALIGN spin.
+  set_pose(1.30, .18);
+  const auto outside_old_band = maze_planner::reactiveVisualCommand(input, p, 0, 1);
+  EXPECT_STREQ(outside_old_band.state, "APPROACH");
+  EXPECT_GT(outside_old_band.v, 0.0);
+  // Outside the widened zone (1.60 m) the same bearing must still align first.
+  set_pose(1.80, .18);
+  const auto outside = maze_planner::reactiveVisualCommand(input, p, 0, 1);
+  EXPECT_STREQ(outside.state, "ALIGN");
+  EXPECT_DOUBLE_EQ(outside.v, 0.0);
+}
+
+TEST(DirectReactive, ParkZoneLargeBearingTurnsTightlyInsteadOfOvershooting) {
+  // R2 regression: inside the 1.60 m parking band the old fixed turn_gain=1.0
+  // produced R = v / w = 1.05 / 0.50 = 2.10 m with the robot only ~0.8 m from
+  // the wall, so it drifted past the finish-box corridor and blocked at 0.58 m
+  // (move_base re-park, +5.1 s). The compact turn-in law must keep APPROACH
+  // (v > 0) while trading speed for yaw rate so the radius closes to < 0.6 m.
+  maze_planner::ReactiveParameters p;
+  p.terminal_only = true;
+  p.max_speed = 1.05;              // production visual_max_speed
+  p.min_approach_speed = 0.10;
+  p.max_turn = 1.40;               // production visual_max_turn
+  p.turn_gain = 1.0;               // production default
+  p.aim_finish_box_center = true;  // production terminal aim
+  p.metric_stop_depth_min = 0.42;
+  p.metric_stop_depth_max = 0.66;
+  p.max_parking_yaw_rad = 45.0 * M_PI / 180.0;
+  p.min_finish_box_coverage = 0.75;
+  auto input = visible(0.0, .06);
+  input.wall_valid = true;
+  input.wall_outward = {-1.0, 0.0};  // Robot faces +x, wall normal faces back.
+  const auto set_pose = [&](double depth, double lateral) {
+    input.wall_marker = {depth, lateral};
+    input.bearing = std::atan2(lateral, depth);
+  };
+
+  // 0.85 m depth, 0.18 m lateral: park-zone suppressed ALIGN, bearing 0.45 rad
+  // (aim point at finish_box_center_depth 0.48 m). Must not overshoot.
+  set_pose(.85, .18);
+  const double aim_bearing = std::atan2(.18, .85 - .48);
+  const auto tight = maze_planner::reactiveVisualCommand(input, p, 0, 1);
+  EXPECT_STREQ(tight.state, "APPROACH");
+  EXPECT_GT(tight.v, 0.0);
+  EXPECT_LE(tight.v, 0.45 + 1e-9);
+  EXPECT_GT(std::fabs(tight.w), std::fabs(aim_bearing));  // gain >= 2.2x
+  EXPECT_GT(std::fabs(tight.w), 0.0);
+  EXPECT_LT(tight.v / std::fabs(tight.w), 0.60);  // Radius was 2.10 m.
+
+  // The existing wall-depth taper still caps the compact turn-in speed near
+  // the stop point (0.18 m above metric_stop_depth_min -> 0.396 m/s).
+  set_pose(.60, .50);
+  const double taper_bearing = std::atan2(.50, .60);
+  const auto near_limit = maze_planner::reactiveVisualCommand(input, p, 0, 1);
+  EXPECT_STREQ(near_limit.state, "APPROACH");
+  EXPECT_GT(near_limit.v, 0.0);
+  EXPECT_LE(near_limit.v, (.60 - p.metric_stop_depth_min) * 2.2 + 1e-9);
+  EXPECT_LE(near_limit.v, 0.45 + 1e-9);
+  EXPECT_GT(std::fabs(near_limit.w), std::fabs(taper_bearing));
+}
+
 TEST(DirectReactive, SearchesWhenTheTargetIsAbsent) {
   maze_planner::ReactiveParameters p;
   maze_planner::ReactiveInput input;
@@ -360,6 +456,7 @@ TEST(DirectReactive, ObliqueParkingStopsInsideFinishWithoutAlignSpin) {
   strict_pinned.front_clearance = 0.13;
   EXPECT_STREQ(maze_planner::reactiveVisualCommand(strict_pinned, p, 0, 1, false).state, "BLOCKED");
 }
+
 
 int main(int argc, char** argv) {
   testing::InitGoogleTest(&argc, argv);

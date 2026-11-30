@@ -13,14 +13,21 @@ TebLocalPlannerROS:
   # At 0.10 m/s, a fine time grid and long horizon made control exceed the
   # 0.5 s command timeout. This grid/horizon passed the 2026-10-07 isolated replay.
   teb_autosize: true
-  dt_ref: 0.18
+  dt_ref: 0.17
   dt_hysteresis: 0.04
-  global_plan_overwrite_orientation: true
-  allow_init_with_backwards_motion: true
+  global_plan_overwrite_orientation: false
+  # Never seed the optimizer with a backwards motion: TEB used to burn 1.2-4.3 s
+  # on pointless three-point turns at straight-bend corners (1.94, 0.50) and
+  # (3.84, -3.85). max_vel_x_backwards stays available for the optimizer itself.
+  allow_init_with_backwards_motion: false
   max_global_plan_lookahead_dist: 2.10
   global_plan_viapoint_sep: 0.45
   via_points_ordered: true
-  feasibility_check_no_poses: 8
+  # 8 poses at 1.25 m/s looks ~1.6 m ahead; tight corners and 0.62 m gates then
+  # report "trajectory is not feasible" and reset the planner (6x R4, 4x R5).
+  # 4 keeps a 0.7 m lookahead; the swept 24-vertex checks in
+  # ForwardTebLocalPlanner and serial_bridge remain the collision authority.
+  feasibility_check_no_poses: 4
   exact_arc_length: true
   publish_feedback: false
 
@@ -30,9 +37,9 @@ TebLocalPlannerROS:
   max_vel_x_backwards: 0.15
   max_vel_y: 0.0
   max_vel_theta: 1.00
-  acc_lim_x: 1.10
+  acc_lim_x: 2.60
   acc_lim_y: 0.0
-  acc_lim_theta: 2.20
+  acc_lim_theta: 4.50
   min_turning_radius: 0.0
   wheelbase: 0.0
   cmd_angle_instead_rotvel: false
@@ -41,7 +48,7 @@ TebLocalPlannerROS:
   xy_goal_tolerance: 0.15
   yaw_goal_tolerance: 0.20
   latch_xy_goal_tolerance: true
-  free_goal_vel: false
+  free_goal_vel: true
 
   # TEB must use the same real asymmetric outline as both costmaps.  Distances
   # below are additional clearances outside this polygon, not a replacement
@@ -49,10 +56,10 @@ TebLocalPlannerROS:
   footprint_model:
     type: polygon
     vertices: [[0.3483, 0.24], [0.3483, -0.24], [-0.1517, -0.24], [-0.1517, 0.24]]
-  # Hard floor is only 5 cm outside the real body: the tightest legal gap
-  # (~0.59 m) leaves ~5 cm per side, so a 10 cm floor risks reporting
-  # infeasible. Soft inflation extends to 24 cm so the preferred buffer stays
-  # outside serial_bridge's 0.12 m emergency-stop band. These are optimization
+  # Restored P6 floor, the 12/12 zero-collision zero-timeout baseline. The
+  # 3.5 cm probe let R2 drift to 0.84 cm true clearance; 5 cm keeps every
+  # accepted run at >= 3.4 cm while soft inflation reaches 24 cm outside
+  # serial_bridge's 0.12 m emergency-stop band. These are optimization
   # penalties, not guarantees.
   min_obstacle_dist: 0.05
   inflation_dist: 0.24
@@ -76,12 +83,15 @@ TebLocalPlannerROS:
   weight_acc_lim_x: 2.0
   weight_acc_lim_theta: 1.8
   weight_kinematics_nh: 1000.0
-  weight_kinematics_forward_drive: 40.0
+  # P6 value (180 also passed): strongly suppresses residual reverse arcs on
+  # forward-drivable bends. feasibility_check_no_poses: 4 and the new global
+  # homotopy hysteresis bound the reset avalanche at slot mouths.
+  weight_kinematics_forward_drive: 160.0
   weight_kinematics_turning_radius: 1.0
-  weight_optimaltime: 3.5
+  weight_optimaltime: 7.0
   weight_shortest_path: 0.0
   weight_obstacle: 50.0
-  weight_inflation: 3.0
+  weight_inflation: 2.5
   # Follow the wide-corridor smoothed global reference without oscillating on tight turnarounds.
   weight_viapoint: 0.45
   weight_adapt_factor: 2.0
@@ -105,7 +115,11 @@ TebLocalPlannerROS:
   # rebuild the forward horizon.  This never commands a reverse recovery.
   shrink_horizon_backup: true
   shrink_horizon_min_duration: 5.0
-  oscillation_recovery: true
+  # Oscillation recovery commands a fixed ~5 s reverse burst at -0.15 m/s, which
+  # was the residual 1.2-5.5 s of pointless K-turn reversing per scenario (R2
+  # 5.5 s, R4 2.6 s, R6 2.2 s). min_vel_x/max_vel_x_backwards still bound the
+  # optimizer, and forward_teb keeps its own swept 0.40 m controlled-reverse cap.
+  oscillation_recovery: false
   oscillation_v_eps: 0.05
   oscillation_omega_eps: 0.10
   oscillation_recovery_min_duration: 5.0

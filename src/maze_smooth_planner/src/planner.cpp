@@ -86,11 +86,31 @@ class SmoothGlobalPlanner : public nav_core::BaseGlobalPlanner {
        footprintReplan(from,to,snapshot,body,cfg_,output)) {
       valid=true;search_replan=true;stats.fallback=true;
     }
+    // Global homotopy hysteresis: keep the previous, still-collision-free
+    // branch unless the fresh plan is a clearly different and >=25% shorter
+    // detour. A new obstacle invalidates the old branch inside the helper.
+    bool retained_homotopy=false,reused_previous=false;
+    if(valid){
+      std::vector<Pose> retained;
+      if(have_last_ && preferPreviousHomotopy(from,to,last_plan_,last_goal_,
+                                             output,snapshot,body,cfg_,retained)){
+        output=std::move(retained);retained_homotopy=true;
+      }
+      last_plan_=output;last_goal_=to;have_last_=true;
+    }else if(have_last_){
+      std::vector<Pose> suffix;
+      if(previousPlanSuffix(from,to,last_plan_,last_goal_,snapshot,body,cfg_,suffix)){
+        output=std::move(suffix);valid=true;reused_previous=true;retained_homotopy=true;
+        last_plan_=output;last_goal_=to;
+      }
+    }
     stats.elapsed_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();
     std::ostringstream json;json<<"{\"valid\":"<<(valid?"true":"false")<<",\"raw_poses\":"<<raw.size()
       <<",\"smooth_poses\":"<<output.size()<<",\"rounded_corners\":"<<stats.rounded_corners
       <<",\"repair_steps\":"<<stats.repair_steps<<",\"fallback\":"<<(stats.fallback?"true":"false")<<",\"smoothing_ms\":"<<stats.elapsed_ms
       <<",\"search_replan\":"<<(search_replan?"true":"false")
+      <<",\"retained_homotopy\":"<<(retained_homotopy?"true":"false")
+      <<",\"reused_previous_plan\":"<<(reused_previous?"true":"false")
       <<",\"start_free\":"<<(start_free?"true":"false")
       <<",\"start_unpadded_free\":"<<(start_unpadded_free?"true":"false")
       <<",\"start_escaped\":"<<(!start_free && search_replan?"true":"false")
@@ -110,6 +130,7 @@ class SmoothGlobalPlanner : public nav_core::BaseGlobalPlanner {
   costmap_2d::Costmap2DROS* map_=nullptr;
   global_planner::GlobalPlanner raw_;
   Config cfg_;std::mutex mutex_;
+  std::vector<Pose> last_plan_;Pose last_goal_{0,0,0};bool have_last_=false;
   ros::Publisher plan_pub_,compatible_pub_,raw_pub_,diag_pub_;
 };
 }

@@ -74,18 +74,27 @@ inline double reactiveApproachSpeed(const ReactiveInput& input,
   const double low = std::min(p.max_speed, std::max(0.05, p.min_approach_speed));
   if (p.max_speed <= low + 1e-6) return p.max_speed;
 
+  // Terminal wall approach: the metric stop depth already guarantees the last
+  // decimetres, so a 0.55 m front_clearance / 45% contour pre-taper would only
+  // add a triple-stacked crawl (0.10 m/s) over the final 30 cm. Keep the cruise
+  // speed until either the contour is nearly filled or the wall depth taper
+  // takes over.
+  const bool wall_terminal = p.terminal_only && input.wall_valid;
   double area_scale = 1.0;
   if (p.stop_ratio > 1e-6) {
-    const double start_ratio = 0.45 * p.stop_ratio;
+    const double start_ratio = (wall_terminal ? 0.78 : 0.45) * p.stop_ratio;
     if (input.contour_ratio > start_ratio) {
       area_scale = std::max(
           0.0, std::min(1.0, (p.stop_ratio - input.contour_ratio) /
                                  (p.stop_ratio - start_ratio)));
     }
   }
+  const double dist_start = wall_terminal ? 0.36 : 0.55;
+  const double dist_floor = wall_terminal ? 0.12 : 0.20;
   double dist_scale = 1.0;
-  if (std::isfinite(input.front_clearance) && input.front_clearance < 0.55) {
-    dist_scale = std::max(0.0, std::min(1.0, (input.front_clearance - 0.20) / 0.35));
+  if (std::isfinite(input.front_clearance) && input.front_clearance < dist_start) {
+    dist_scale = std::max(0.0, std::min(1.0, (input.front_clearance - dist_floor) /
+                                                 (dist_start - dist_floor)));
   }
   return low + (p.max_speed - low) * std::min(area_scale, dist_scale);
 }
@@ -242,9 +251,30 @@ inline ReactiveCommand reactiveVisualCommand(const ReactiveInput& input,
   const bool final_yaw_align = input.wall_valid && wall_depth <= .65 &&
       std::abs(normal_yaw) > yaw_threshold;
   const double steer_threshold = previously_aligning ? .65 * p.turn_before_drive : p.turn_before_drive;
-  const bool steer_align = std::fabs(steer_bearing) >= steer_threshold;
+  const bool steer_align_raw = std::fabs(steer_bearing) >= steer_threshold;
+  // Inside the parking zone (wall already in the finish band, body yaw already
+  // within max_parking_yaw_rad) a large bearing to the paper now comes from the
+  // near-field side view of the blue sheet, not from a real misalignment.
+  // Decelerating to zero and spinning there used to cost 1.3-2.4 s and could
+  // even increase the yaw error. Keep creeping+steering on the APPROACH arc
+  // instead; final_yaw_align, visual_align, the livelock guard below and the
+  // swept-arc clearance check stay in force.
+  // The parking zone reaches 1.60 m: from there the finish-box aim point keeps
+  // the bearing usable and the near-field side view of the blue sheet would
+  // otherwise fake a large misalignment (observed 0.67 m depth, 0.32 m front,
+  // 1.16 s of in-place spinning 6 cm before the stop point). It also covers the
+  // visual handoff at max_handoff_distance 2.10 (R2 crossed at 1.32 m depth and
+  // still braked into a 1.0 s ALIGN spin). P5b proved the old 1.05 m band is
+  // unstable with the raised speed/TEB limits (R2 diverged: 44 s, 252
+  // infeasible, 0% coverage), so the 1.60 m band is the validated setting.
+  const double park_zone_depth =
+      std::max(p.wall_align_enable_distance, 1.60);
+  const bool park_zone_align = p.terminal_only && input.wall_valid &&
+      wall_depth <= park_zone_depth && !final_yaw_align &&
+      std::fabs(steer_bearing) < 1.05;
+  const bool steer_align = steer_align_raw && !park_zone_align;
   if (p.terminal_only && input.wall_valid && wall_depth <= .65 &&
-      !final_yaw_align && steer_align) {
+      !final_yaw_align && steer_align_raw) {
     const double steer_vs_normal = std::atan2(
         std::sin(steer_bearing - normal_yaw),
         std::cos(steer_bearing - normal_yaw));
@@ -277,7 +307,8 @@ inline ReactiveCommand reactiveVisualCommand(const ReactiveInput& input,
     return result;
   }
   if (input.wall_valid)
-    drive_speed = std::min(drive_speed, std::max(.06, (wall_depth - p.metric_stop_depth_min) * 1.1));
+    drive_speed = std::min(drive_speed, std::max(p.terminal_only ? .13 : .06,
+                                                (wall_depth - p.metric_stop_depth_min) * 2.2));
 
   // A nearby return is a bypass obstacle when it is clearly in front of the
   // estimated paper plane. The paper's own wall remains the approach target.
@@ -320,6 +351,25 @@ inline ReactiveCommand reactiveVisualCommand(const ReactiveInput& input,
 
   result.v = drive_speed;
   result.w = clipped(p.turn_gain*steer_bearing, p.max_turn);
+  // P5-R2 regression (+5.1 s): inside the 1.60 m parking band park_zone_align
+  // suppresses the in-place ALIGN spin, but the fixed turn_gain 1.0 at the
+  // 1.05 m/s terminal speed gave R = v / w = 2.10 m with only ~0.8 m left to
+  // the wall. The robot drifted laterally out of the finish-box corridor and
+  // blocked at 0.58 m (terminalOffsetUnreachable -> BLOCKED -> move_base
+  // re-park). Trade speed for yaw rate while the band still has depth: keep
+  // APPROACH rolling (never v == 0) on a ~0.45 m radius so a 0.4-0.5 rad
+  // correction closes in ~0.4 s. The wall-depth taper above, the remaining
+  // depth step limit below and the full swept-arc clearance check stay in
+  // force; if the tighter arc is not clear the ALIGN fallback below still
+  // stops the robot instead of driving it into the wall.
+  if (park_zone_align && steer_align_raw) {
+    const double tight_w =
+        clipped(std::max(p.turn_gain, 2.2) * steer_bearing, p.max_turn);
+    const double heading_scale =
+        std::max(0.25, std::cos(std::min(1.2, std::fabs(steer_bearing))));
+    result.v = std::min(result.v, std::min(0.45, drive_speed * heading_scale));
+    result.w = tight_w;
+  }
   result.state = "APPROACH";
   double duration = .60;
   if (p.terminal_only && obstacle) {
@@ -347,6 +397,19 @@ inline ReactiveCommand reactiveVisualCommand(const ReactiveInput& input,
   if (p.terminal_only && !reactivePathClear(input, result.v, result.w, duration)) {
     result.v = result.w = 0.0;
     result.state = "BLOCKED";
+    // Suppressed near-wall ALIGN: if the forward arc is not clear, fall back to
+    // the conservative in-place rotation (never a blind drive into the wall).
+    if (park_zone_align && steer_align_raw) {
+      const double min_sweep = .20;
+      const double turn = clipped(p.turn_gain*steer_bearing,
+                                  std::min(p.max_turn, std::abs(steer_bearing) / min_sweep));
+      const double align_duration = turn == 0.0 ? 0.0 :
+          std::max(min_sweep, std::min(.55, std::abs(steer_bearing / turn)));
+      if (reactivePathClear(input, 0.0, turn, align_duration)) {
+        result.w = turn;
+        result.state = "ALIGN";
+      }
+    }
   }
   return result;
 }

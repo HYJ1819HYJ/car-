@@ -36,6 +36,26 @@ bool footprintReplan(const Pose& start, const Pose& goal,
                      const costmap_2d::Costmap2D&,
                      const std::vector<geometry_msgs::Point>&, const Config&,
                      std::vector<Pose>&);
+// Rebuild the still-collision-free remainder of the previous global plan that
+// starts at the current pose. Returns false (and an empty suffix) unless the
+// previous plan is relevant, close to the robot, and passes the hard padded
+// footprint sweep. A new dynamic obstacle therefore invalidates it instantly.
+bool previousPlanSuffix(const Pose& start, const Pose& goal,
+                        const std::vector<Pose>& previous_plan,
+                        const Pose& previous_goal,
+                        const costmap_2d::Costmap2D&,
+                        const std::vector<geometry_msgs::Point>&, const Config&,
+                        std::vector<Pose>& suffix_out);
+// Hysteresis for the global homotopy branch. Keeps the previous branch while
+// it is still collision-free unless the fresh candidate is a clearly different,
+// at-least-25%-shorter detour. Same-branch refinements always use the fresh plan.
+bool preferPreviousHomotopy(const Pose& start, const Pose& goal,
+                            const std::vector<Pose>& previous_plan,
+                            const Pose& previous_goal,
+                            const std::vector<Pose>& candidate_plan,
+                            const costmap_2d::Costmap2D&,
+                            const std::vector<geometry_msgs::Point>&, const Config&,
+                            std::vector<Pose>& retained_out);
 bool smooth(const std::vector<Pose>&, const costmap_2d::Costmap2D&,
             const std::vector<geometry_msgs::Point>&, const Config&,
             std::vector<Pose>&, Statistics&);

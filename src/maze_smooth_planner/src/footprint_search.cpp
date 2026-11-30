@@ -20,29 +20,67 @@ bool paddingEscape(const Pose& start, const costmap_2d::Costmap2D& map,
     radius = std::max(radius, std::hypot(p.x, p.y) + 2 * cfg.collision_padding);
   double best = std::numeric_limits<double>::infinity();
   const int initial = collisionCells(start, map, body, cfg.collision_padding);
+  const double sweep_step = map.getResolution() / 2;
+  // A differential drive follows a constant-curvature arc while its heading
+  // changes. Straight lines and in-place turns alone cannot recenter a body
+  // that is already offset or slightly rotated inside a long oblique slot:
+  // the padded footprint keeps touching one wall until curvature pulls it back.
   const auto consider = [&](double ds, double dyaw) {
+    if (ds < 0 && (!cfg.allow_reverse || -ds > cfg.max_reverse_distance + 1e-9)) return;
     const double sweep = std::abs(ds) + radius * std::abs(dyaw);
-    if (sweep >= best || (ds < 0 && (!cfg.allow_reverse || -ds > cfg.max_reverse_distance))) return;
-    const double dx = ds * std::cos(start.yaw), dy = ds * std::sin(start.yaw);
-    const Pose end{start.x + dx, start.y + dy, start.yaw + dyaw};
+    if (sweep >= best) return;
+    std::vector<Pose> arc;
+    if (std::abs(ds) < 1e-9) {
+      arc = {start, Pose{start.x, start.y, start.yaw + dyaw}};
+    } else {
+      const double curvature = dyaw / ds;
+      const int steps = std::max(2, static_cast<int>(std::ceil(std::abs(ds) / sweep_step)));
+      arc.reserve(static_cast<size_t>(steps) + 1);
+      arc.push_back(start);
+      for (int i = 1; i <= steps; ++i) {
+        const double s = ds * i / steps;
+        const double yaw = start.yaw + curvature * s;
+        double px, py;
+        if (std::abs(curvature) < 1e-6) {
+          px = start.x + s * std::cos(start.yaw);
+          py = start.y + s * std::sin(start.yaw);
+        } else {
+          px = start.x + (std::sin(yaw) - std::sin(start.yaw)) / curvature;
+          py = start.y - (std::cos(yaw) - std::cos(start.yaw)) / curvature;
+        }
+        arc.push_back(Pose{px, py, yaw});
+      }
+    }
+    const Pose& end = arc.back();
     if (!poseFree(end, map, body, cfg.collision_padding) ||
-        !pathFree({start, end}, map, body, 0.0)) return;
-    const int steps = std::max(1, static_cast<int>(std::ceil(sweep / (map.getResolution() / 2))));
+        !pathFree(arc, map, body, 0.0)) return;
+    // Contact may only shrink along the escape: never trade one wall for another.
     int previous = initial;
-    for (int i = 1; i <= steps; ++i) {
-      const double t = static_cast<double>(i) / steps;
-      const int hits = collisionCells({start.x + t * dx, start.y + t * dy, start.yaw + t * dyaw},
-                                      map, body, cfg.collision_padding);
-      if (hits > previous) return;
-      previous = hits;
+    for (size_t i = 1; i < arc.size(); ++i) {
+      const double dx = arc[i].x - arc[i - 1].x, dy = arc[i].y - arc[i - 1].y;
+      const double dyaw_step = arc[i].yaw - arc[i - 1].yaw;
+      const double segment = std::hypot(dx, dy) + radius * std::abs(dyaw_step);
+      const int steps = std::max(1, static_cast<int>(std::ceil(segment / sweep_step)));
+      for (int j = 1; j <= steps; ++j) {
+        const double t = static_cast<double>(j) / steps;
+        const int hits = collisionCells({arc[i - 1].x + t * dx, arc[i - 1].y + t * dy,
+                                         arc[i - 1].yaw + t * dyaw_step},
+                                        map, body, cfg.collision_padding);
+        if (hits > previous) return;
+        previous = hits;
+      }
     }
     best = sweep;
     escape = end;
     reverse_used = std::max(0.0, -ds);
   };
   // A differential-drive vehicle can translate only along its heading.
-  for (double ds : {.05, .10, .15, .20, .25, .35, -.05, -.10, -.15, -.20, -.25}) consider(ds, 0.0);
+  for (double ds : {.05, .10, .15, .20, .25, .35, .45, .55,
+                    -.05, -.10, -.15, -.20, -.25, -.35}) consider(ds, 0.0);
   for (int degrees : {10, -10, 20, -20, 30, -30}) consider(0.0, degrees * M_PI / 180);
+  // Shallow forward arcs are the differential-drive way out of a slot.
+  for (double ds : {.15, .25, .40})
+    for (int degrees : {6, -6, 12, -12, 18, -18}) consider(ds, degrees * M_PI / 180);
   return std::isfinite(best);
 }
 bool searchLattice(const Pose& search_start, const Pose& goal,
@@ -219,23 +257,42 @@ bool searchLattice(const Pose& search_start, const Pose& goal,
     return ds >= -1e-9 || (cfg.allow_reverse && used - ds <= cfg.max_reverse_distance + 1e-6);
   };
   // Connect the exact robot pose; never quantize its published start away.
+  // In the 16-heading pass a half-cell (2.5 cm) snap can consume the whole
+  // lateral budget of a narrow slot, so seed the true continuous pose as a
+  // zero-cost node instead of forcing the search to start on the coarse grid.
+  const int exact_start = (!grid_aligned && inside(sx, sy)) ? index(sx, sy, sh) : -1;
+  if (exact_start >= 0) {
+    poses[exact_start] = search_start;
+    distance[exact_start] = 0.0;
+    if (cfg.allow_reverse) reverse_used[exact_start] = initial_reverse;
+    previous[exact_start] = -1;
+    open.push({heuristic(exact_start), exact_start});
+  }
   for(int y=sy-1;y<=sy+1;++y)for(int x=sx-1;x<=sx+1;++x){
     if(!inside(x,y))continue;
-    const int id=index(x,y,sh);
-    const auto p=grid_pose(id);
-    const double length = std::hypot(p.x-search_start.x,p.y-search_start.y);
-    const double projection = motion(search_start, p);
-    const double ds = projection < -1e-9 ? -length : projection;
-    if ((cfg.allow_reverse || start_escaped) && !bounded(initial_reverse, ds)) continue;
-    if((!grid_aligned || grid_pose_free(id)) && pathFree({search_start,p},map,body,cfg.collision_padding)){
-      if (!grid_aligned) poses[id]=p;
-      distance[id]=length;
-      if (cfg.allow_reverse) {
-        if (ds < -1e-9) distance[id] *= cfg.reverse_cost_multiplier;
-        reverse_used[id] = ds > 1e-9 ? 0.0 : initial_reverse + std::max(0.0, -ds);
+    // Also bridge the exact pose to the two neighbouring headings: a small
+    // heading offset is cheap to unroll, while the coarse grid alone may not
+    // contain any padded-clear heading inside a slot.
+    for (int turn : {0, 1, -1}) {
+      const int hh = (sh + turn + heading_count) % heading_count;
+      const int id=index(x,y,hh);
+      if (id == exact_start) continue;
+      const auto p=grid_pose(id);
+      const double length = std::hypot(p.x-search_start.x,p.y-search_start.y);
+      const double projection = motion(search_start, p);
+      const double ds = projection < -1e-9 ? -length : projection;
+      if ((cfg.allow_reverse || start_escaped) && !bounded(initial_reverse, ds)) continue;
+      if((!grid_aligned || grid_pose_free(id)) && pathFree({search_start,p},map,body,cfg.collision_padding)){
+        if (!grid_aligned) poses[id]=p;
+        const double candidate = ds < -1e-9 ? length * cfg.reverse_cost_multiplier : length;
+        if (candidate >= distance[id] - 1e-9) continue;
+        distance[id]=candidate;
+        if (cfg.allow_reverse) {
+          reverse_used[id] = ds > 1e-9 ? 0.0 : initial_reverse + std::max(0.0, -ds);
+        }
+        previous[id]=-1;
+        open.push({distance[id]+heuristic(id),id});
       }
-      previous[id]=-1;
-      open.push({distance[id]+heuristic(id),id});
     }
   }
   int finish=-1;
@@ -298,7 +355,10 @@ bool searchLattice(const Pose& search_start, const Pose& goal,
   }
   if(finish<0)return false;
   for(int id=finish;id>=0;id=previous[id])out.push_back(pose_at(id));
-  std::reverse(out.begin(),out.end());out.insert(out.begin(),search_start);out.push_back(goal);
+  std::reverse(out.begin(),out.end());
+  if (std::hypot(out.front().x-search_start.x,out.front().y-search_start.y)>1e-6||
+      std::abs(out.front().yaw-search_start.yaw)>1e-6)out.insert(out.begin(),search_start);
+  out.push_back(goal);
   // A final independent complete-path check also covers exact connectors.
   if(!pathFree(out,map,body,cfg.collision_padding)){out.clear();return false;}
   return true;
