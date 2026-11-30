@@ -307,6 +307,72 @@ TEST(FinishEntrance, GradedObliqueEntranceYawStepsDownNearSideWall) {
   EXPECT_LT(delta, max_oblique - 1e-3);
 }
 
+TEST(FinishEntrance, ReachableMaskBlocksImpassableNarrowSlit) {
+  auto map = room();  // 160x100, res=0.05m -> 8.0m x 5.0m
+  // Build a vertical wall at x=80 (4.0m) with ONLY a 0.35m slit (y=47..53, 7 cells=0.35m)
+  // that is wider than inscribed radius (0.15m) but narrower than the 0.48m vehicle.
+  for (int y = 0; y < 100; ++y) {
+    if (y >= 47 && y <= 53) continue;
+    map.data[y * map.info.width + 80] = 100;
+  }
+  const maze_planner::CorridorGrid grid(map);
+  const maze_planner::Point2 robot(2.0, 2.5);
+  const maze_planner::Point2 beyond(6.0, 2.5);
+  // Raw cost-only reachableMask leaks through the 0.35m slit.
+  const auto raw_mask = maze_planner::reachableMask(grid, robot, 0.0);
+  EXPECT_TRUE(raw_mask[grid.cell(beyond)]);
+  // Width-checked reachableMask (0.24m half-width) blocks the 0.35m slit.
+  const auto width_mask = maze_planner::reachableMask(grid, robot, 0.24);
+  EXPECT_FALSE(width_mask[grid.cell(beyond)]);
+  // Widening the slit to 0.70m (y=43..56) allows passage.
+  for (int y = 43; y <= 56; ++y) map.data[y * map.info.width + 80] = 0;
+  const maze_planner::CorridorGrid wide_grid(map);
+  const auto wide_mask = maze_planner::reachableMask(wide_grid, robot, 0.24);
+  EXPECT_TRUE(wide_mask[wide_grid.cell(beyond)]);
+}
+
+TEST(FinishEntrance, DeferApproachPreemptionDuringFarTurnOnly) {
+  // Mid-turn far target (>2.5m, |w|>0.35) with healthy SEARCH -> defer.
+  EXPECT_TRUE(maze_planner::shouldDeferApproachPreemption(5.5, 0.90, false));
+  // Straightaway far target (|w|<=0.35) -> switch immediately.
+  EXPECT_FALSE(maze_planner::shouldDeferApproachPreemption(5.5, 0.15, false));
+  // Close target (<=2.5m) even while turning -> switch immediately.
+  EXPECT_FALSE(maze_planner::shouldDeferApproachPreemption(2.0, 0.90, false));
+  // SEARCH plan failing -> never defer.
+  EXPECT_FALSE(maze_planner::shouldDeferApproachPreemption(5.5, 0.90, true));
+}
+
+TEST(FinishEntrance, ClassifyTargetUpdateUnifiesAnchorRefineSmoothAndObserve) {
+  using namespace maze_planner;
+  const Point2 robot(3.5, 0.0);
+  const TargetTrackSample optical_lock{{3.5, -5.0}, {0.0, 1.0}, 5.0, false};
+  const TargetTrackSample wall_anchor{{3.6, -5.2}, {0.0, 1.0}, 5.2, true};
+  EXPECT_EQ(classifyTargetUpdate(optical_lock, wall_anchor, robot),
+            TargetUpdateDecision::AnchorToWall);
+
+  // Wall-anchored lock should not be downgraded by a nearby optical-only sighting,
+  // but still counts as ObserveOnly so verification sees the marker.
+  const TargetTrackSample wall_lock{{3.59, -5.19}, {0.0, 1.0}, 5.9, true};
+  const TargetTrackSample nearby_optical{{3.70, -5.10}, {0.0, 1.0}, 5.8, false};
+  EXPECT_EQ(classifyTargetUpdate(wall_lock, nearby_optical, robot),
+            TargetUpdateDecision::ObserveOnly);
+
+  // Nearby wall-anchored observation smooths in place.
+  const TargetTrackSample nearby_wall{{3.70, -5.15}, {0.0, 1.0}, 5.6, true};
+  EXPECT_EQ(classifyTargetUpdate(wall_lock, nearby_wall, robot),
+            TargetUpdateDecision::Smooth);
+
+  // Significantly closer observation on the same wall outside 0.55m refines the lock.
+  const TargetTrackSample closer_wall{{4.28, -5.17}, {0.0, 1.0}, 3.1, true};
+  EXPECT_EQ(classifyTargetUpdate(wall_lock, closer_wall, robot),
+            TargetUpdateDecision::RefineOnWall);
+
+  // Unrelated distant observation on another wall is rejected.
+  const TargetTrackSample unrelated{{6.0, -2.0}, {-1.0, 0.0}, 3.0, true};
+  EXPECT_EQ(classifyTargetUpdate(wall_lock, unrelated, robot),
+            TargetUpdateDecision::Reject);
+}
+
 int main(int argc, char** argv) {
   testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();

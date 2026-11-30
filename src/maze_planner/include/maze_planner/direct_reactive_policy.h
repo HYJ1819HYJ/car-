@@ -98,6 +98,34 @@ inline double effectiveAlignExitYaw(const ReactiveParameters& p) {
                                 p.max_parking_yaw_rad - 4.0 * M_PI / 180.0));
 }
 
+inline std::vector<Point2> effectiveFootprintPolygon(
+    const stm32_bridge::SafetyFootprint& footprint) {
+  std::vector<Point2> poly;
+  poly.reserve(footprint.vertices.size());
+  for (const auto& vertex : footprint.vertices) {
+    poly.emplace_back(vertex.x, vertex.y);
+  }
+  if (poly.size() < 3) {
+    poly = {{footprint.front, footprint.half_width},
+            {footprint.front, -footprint.half_width},
+            {footprint.rear, -footprint.half_width},
+            {footprint.rear, footprint.half_width}};
+  }
+  return poly;
+}
+
+inline bool footprintSatisfiesFinishBox(const WallObservation& wall,
+                                        const std::vector<Point2>& footprint,
+                                        double finish_box_size,
+                                        double margin,
+                                        double min_coverage) {
+  if (min_coverage < 1.0 - 1e-6) {
+    return footprintFinishCoverage(wall, {}, 0.0, footprint, finish_box_size, margin) + 1e-9 >=
+           min_coverage;
+  }
+  return footprintInsideFinish(wall, {}, 0.0, footprint, finish_box_size, margin);
+}
+
 inline bool parkingStopReached(const ReactiveInput& input, const ReactiveParameters& p) {
   if (!input.wall_valid) {
     return input.permit_visual_stop && visualStopReached(input.target_visible, input.contour_ratio,
@@ -105,32 +133,41 @@ inline bool parkingStopReached(const ReactiveInput& input, const ReactiveParamet
   }
   const WallObservation wall{input.wall_marker, input.wall_outward};
   const double depth = -dot(wall.marker, wall.outward);
-  const double lateral = std::abs(dot(wall.marker, {-wall.outward.y, wall.outward.x}));
   const double yaw_err = std::abs(parkingYaw(wall));
-  const double max_stop_depth = std::max(.70, p.metric_stop_depth_max);
-  if (depth > max_stop_depth || yaw_err > p.max_parking_yaw_rad) return false;
-  std::vector<Point2> footprint;
-  for (const auto& vertex : input.footprint.vertices) footprint.emplace_back(vertex.x, vertex.y);
-  if (footprint.size() < 3) {
-    const auto& f = input.footprint;
-    footprint = {{f.front, f.half_width}, {f.front, -f.half_width},
-                 {f.rear, -f.half_width}, {f.rear, f.half_width}};
+  if (depth < p.metric_stop_depth_min || depth > p.metric_stop_depth_max ||
+      yaw_err > p.max_parking_yaw_rad) {
+    return false;
   }
-  if (depth >= p.metric_stop_depth_min && depth <= p.metric_stop_depth_max) {
-    if (p.min_finish_box_coverage < 1.0 - 1e-6) {
-      if (footprintFinishCoverage(wall, {}, 0.0, footprint, .80, p.finish_box_margin) + 1e-9 >=
-          p.min_finish_box_coverage) {
-        return true;
-      }
-    } else if (footprintInsideFinish(wall, {}, 0.0, footprint, .80, p.finish_box_margin)) {
-      return true;
-    }
+  return footprintSatisfiesFinishBox(
+      wall, effectiveFootprintPolygon(input.footprint), 0.80,
+      p.finish_box_margin, p.min_finish_box_coverage);
+}
+
+inline bool terminalOffsetUnreachable(const ReactiveInput& input,
+                                      const ReactiveParameters& p,
+                                      double wall_depth) {
+  if (!p.terminal_only || !p.aim_finish_box_center || !input.wall_valid ||
+      wall_depth > 0.58) {
+    return false;
   }
-  // The relaxed measured-depth path still checks all vertices at actual yaw.
-  return depth >= std::min(.47, p.metric_stop_depth_min) && depth <= p.metric_stop_depth_max &&
-         yaw_err <= 8.0 * M_PI / 180.0 && lateral <= .14 &&
-         std::abs(input.bearing) <= M_PI / 30.0 &&
-         footprintInsideFinish(wall, {}, 0.0, footprint);
+  if (wall_depth <= 0.52 && std::isfinite(input.front_clearance) &&
+      input.front_clearance <= 0.14) {
+    return true;
+  }
+  const double wall_lateral = std::abs(
+      dot(input.wall_marker, {-input.wall_outward.y, input.wall_outward.x}));
+  double remaining_depth = std::max(0.0, wall_depth - p.metric_stop_depth_min);
+  if (std::isfinite(input.front_clearance)) {
+    remaining_depth = std::min(remaining_depth, std::max(0.0, input.front_clearance - 0.14));
+  }
+  const double overhang_allowance = p.min_finish_box_coverage < 1.0 - 1e-6
+      ? (1.0 - p.min_finish_box_coverage) * 2.0 * input.footprint.half_width
+      : 0.0;
+  const double base_lat = std::max(
+      0.0, 0.40 - p.finish_box_margin - input.footprint.half_width + overhang_allowance);
+  const double max_reachable_lat =
+      base_lat + remaining_depth * std::tan(std::min(p.max_parking_yaw_rad, 60.0 * M_PI / 180.0));
+  return wall_lateral > max_reachable_lat;
 }
 
 inline double wallAlignedSteeringBearing(const ReactiveInput& input,
@@ -235,30 +272,9 @@ inline ReactiveCommand reactiveVisualCommand(const ReactiveInput& input,
     result.state = "BLOCKED";
     return result;
   }
-  if (p.terminal_only && p.aim_finish_box_center && input.wall_valid &&
-      wall_depth <= 0.58) {
-    if (wall_depth <= 0.52 && std::isfinite(input.front_clearance) &&
-        input.front_clearance <= 0.14) {
-      result.state = "BLOCKED";
-      return result;
-    }
-    const double wall_lateral = std::abs(
-        dot(input.wall_marker, {-input.wall_outward.y, input.wall_outward.x}));
-    double remaining_depth = std::max(0.0, wall_depth - p.metric_stop_depth_min);
-    if (std::isfinite(input.front_clearance)) {
-      remaining_depth = std::min(remaining_depth, std::max(0.0, input.front_clearance - 0.14));
-    }
-    const double overhang_allowance = p.min_finish_box_coverage < 1.0 - 1e-6
-        ? (1.0 - p.min_finish_box_coverage) * 2.0 * input.footprint.half_width
-        : 0.0;
-    const double base_lat = std::max(
-        0.0, 0.40 - p.finish_box_margin - input.footprint.half_width + overhang_allowance);
-    const double max_reachable_lat =
-        base_lat + remaining_depth * std::tan(std::min(p.max_parking_yaw_rad, 60.0 * M_PI / 180.0));
-    if (wall_lateral > max_reachable_lat) {
-      result.state = "BLOCKED";
-      return result;
-    }
+  if (terminalOffsetUnreachable(input, p, wall_depth)) {
+    result.state = "BLOCKED";
+    return result;
   }
   if (input.wall_valid)
     drive_speed = std::min(drive_speed, std::max(.06, (wall_depth - p.metric_stop_depth_min) * 1.1));

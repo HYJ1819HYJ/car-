@@ -13,25 +13,38 @@ inline bool limitReverseSpeed(double limit, double& v, double& w) {
   return true;
 }
 
-inline bool keepFrontLimitedRotation(double& v, double w) {
-  if (v <= 1e-3 || v >= .03 || std::abs(w) <= .10) return false;
-  v = 0.0;
-  return true;
-}
-
-// When very close to a front wall (where front_slow would crush w by >70%),
-// shed tiny forward creep on a clearly turn-dominated command so the vehicle
-// rotates in place at full safe angular rate (still checked by trajectoryBlocked).
-inline bool keepCloseWallTurnInPlace(double front_clearance,
+// Inside the front slowdown zone, convert a nearly-in-place or close-wall
+// turn-dominated command into a pure rotation (v = 0) so proportional front
+// slowdown does not crush angular progress. Full swept collision checking
+// (trajectoryIntersects) still validates the resulting rotation.
+inline bool keepFrontLimitedRotation(double front_clearance,
                                      double stop_distance,
+                                     double slow_distance,
                                      double& v,
                                      double w) {
-  if (!std::isfinite(front_clearance) || front_clearance > stop_distance + 0.10)
+  if (!std::isfinite(front_clearance) || !(front_clearance < slow_distance) ||
+      v <= 1e-3) {
     return false;
-  if (v <= 1e-3 || v > 0.12 || std::abs(w) < 0.25 || std::abs(w) < 2.5 * v)
-    return false;
-  v = 0.0;
-  return true;
+  }
+  const double span = slow_distance - stop_distance;
+  const double scale =
+      span > 1e-6
+          ? std::max(0.0, std::min(1.0,
+                                   (front_clearance - stop_distance) / span))
+          : 0.0;
+  const double slowed_w = std::abs(w) * scale;
+  const bool tiny_creep_rotation = v < 0.03 && std::abs(w) > 0.10;
+  const bool close_wall_turn =
+      front_clearance <= stop_distance + 0.10 &&
+      v <= 0.12 && std::abs(w) >= 0.25 && std::abs(w) >= 2.5 * v;
+  const bool deadlocked_wall_turn =
+      front_clearance <= stop_distance + 0.06 &&
+      std::abs(w) >= 0.35 && std::abs(w) >= 1.2 * v && slowed_w < 0.15;
+  if (tiny_creep_rotation || close_wall_turn || deadlocked_wall_turn) {
+    v = 0.0;
+    return true;
+  }
+  return false;
 }
 
 inline void stopBlockedTrajectory(bool turn_only_safe, double& v, double& w) {

@@ -7,7 +7,7 @@ SmoothGlobalPlanner:
   smoothing_clearance: 0.05
   collision_padding: 0.02
   # Limits search/rounding work; mandatory final sweep checking still runs.
-  max_compute_ms: 50.0
+  max_compute_ms: 35.0
   max_lateral_adjustment: 0.22
   goal_tangent_length: 0.30
   # If local curve repair fails, search a different whole-footprint route.

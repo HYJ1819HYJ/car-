@@ -18,8 +18,9 @@
   <!-- Some launch wrappers still pass the old upper bounds explicitly. -->
   <arg name="cruise_max_speed" value="$(eval min(0.85, float(arg('max_speed'))))"/>
   <arg name="cruise_max_turn" value="$(eval min(1.00, float(arg('max_turn'))))"/>
-  <arg name="approach_max_speed" default="0.85"/>
-  <arg name="approach_max_turn" default="1.00"/>
+  <!-- Single-source defaults: approach limits follow cruise limits unless overridden. -->
+  <arg name="approach_max_speed" default="$(arg cruise_max_speed)"/>
+  <arg name="approach_max_turn" default="$(arg cruise_max_turn)"/>
   <arg name="approach_slowdown_distance" default="2.20"/>
   <arg name="approach_full_slow_distance" default="1.35"/>
   <arg name="allow_controlled_reverse" default="true"/>
@@ -37,14 +38,15 @@
   <arg name="entrance_max_handoff_lateral" default="0.75"/>
   <arg name="entrance_max_handoff_yaw_rad" default="0.80"/>
   <arg name="entrance_max_oblique_deg" default="35.0"/>
-  <arg name="handoff_aim_box_center" default="true"/>
-  <arg name="handoff_box_center_depth" default="0.48"/>
   <arg name="max_parking_yaw_deg" default="45.0"/>
   <arg name="align_exit_yaw_deg" default="35.0"/>
   <arg name="finish_box_margin" default="0.01"/>
   <arg name="min_finish_box_coverage" default="0.75"/>
   <arg name="aim_finish_box_center" default="true"/>
   <arg name="finish_box_center_depth" default="0.48"/>
+  <!-- Shared with visual_handoff_manager by default to prevent two-node drift. -->
+  <arg name="handoff_aim_box_center" default="$(arg aim_finish_box_center)"/>
+  <arg name="handoff_box_center_depth" default="$(arg finish_box_center_depth)"/>
   <arg name="max_target_range" default="8.0"/>
   <arg name="range_absolute_tolerance" default="0.25"/>
   <arg name="range_relative_tolerance" default="0.30"/>
@@ -80,7 +82,7 @@
     <arg name="max_w" value="$(arg cruise_max_turn)"/>
     <arg name="navigation_allow_reverse" value="$(arg allow_controlled_reverse)"/>
     <arg name="safety_stop_distance" value="$(arg safety_stop_distance)"/>
-    <arg name="safety_slow_distance" value="0.50"/>
+    <arg name="safety_slow_distance" value="0.45"/>
     <arg name="safety_prediction_time" value="0.40"/>
     <arg name="safety_collision_padding" value="0.03"/>
     <arg name="navigation_cmd_vel_topic" value="/handoff/cmd_vel_nav"/>

@@ -377,10 +377,10 @@ private:
         ROS_WARN_THROTTLE(1.0, "Lidar timeout: safety stop");
       } else if (scan_fresh) {
         bool directional_stop = false;
-        if (autonomous && front_clearance_ < safety_slow_distance_ &&
-            (stm32_bridge::keepFrontLimitedRotation(v, w) ||
-             stm32_bridge::keepCloseWallTurnInPlace(
-                 front_clearance_, safety_stop_distance_, v, w))) {
+        if (autonomous &&
+            stm32_bridge::keepFrontLimitedRotation(
+                front_clearance_, safety_stop_distance_, safety_slow_distance_,
+                v, w)) {
           control_source += "+front_rotation_only";
         } else if (v > 1e-3 && front_clearance_ <= safety_stop_distance_) {
           v = 0.0;

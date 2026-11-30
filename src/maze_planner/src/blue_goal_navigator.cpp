@@ -170,8 +170,10 @@ class BlueGoalNavigator {
 
     observation_sub_ = nh_.subscribe("/blue_target/observation", 10,
                                      &BlueGoalNavigator::observationCb, this);
-    black_line_sub_ = nh_.subscribe("/black_line/observation", 10,
-                                    &BlueGoalNavigator::blackLineCb, this);
+    if (!competition_mode_) {
+      black_line_sub_ = nh_.subscribe("/black_line/observation", 10,
+                                      &BlueGoalNavigator::blackLineCb, this);
+    }
     scan_sub_ = nh_.subscribe("/scan", 1, &BlueGoalNavigator::scanCb, this);
     camera_info_sub_ = nh_.subscribe("/usb_cam/camera_info", 2,
                                      &BlueGoalNavigator::cameraInfoCb, this);
@@ -198,8 +200,10 @@ class BlueGoalNavigator {
                                        &BlueGoalNavigator::gimbalLockedCb, this);
     enable_sub_ = nh_.subscribe("/blue_autonomy/enable", 2,
                                 &BlueGoalNavigator::enableCb, this);
-    tolerance_client_ = nh_.serviceClient<dynamic_reconfigure::Reconfigure>(
-        "/move_base/TebLocalPlannerROS/set_parameters");
+    if (!competition_mode_) {
+      tolerance_client_ = nh_.serviceClient<dynamic_reconfigure::Reconfigure>(
+          "/move_base/TebLocalPlannerROS/set_parameters");
+    }
     loadFootprint();
     if (!competition_mode_) loadCourseWaypoints();
 
@@ -453,6 +457,7 @@ class BlueGoalNavigator {
   void enableCb(const std_msgs::Bool::ConstPtr& msg) {
     if (!msg->data) {
       enabled_ = false;
+      last_localization_good_time_ = ros::Time();
       if (goal_active_) move_base_.cancelGoal();
       goal_active_ = false;
       goal_kind_ = GoalKind::NONE;
@@ -465,6 +470,7 @@ class BlueGoalNavigator {
 
     if (!enabled_ || state_ == State::COMPLETE || state_ == State::FAILED) {
       enabled_ = true;
+      last_localization_good_time_ = ros::Time();
       mission_enable_time_ = ros::Time::now();
       goal_active_ = false;
       goal_kind_ = GoalKind::NONE;
@@ -483,6 +489,9 @@ class BlueGoalNavigator {
       last_search_check_ = ros::Time(0);
       entrance_unavailable_since_ = ros::Time();
       target_reacquire_after_ = ros::Time();
+      last_pose_time_ = ros::Time();
+      robot_yaw_rate_abs_ = 0.0;
+      plan_stalled_entrances_ = 0;
       pending_observation_.reset();
       current_goal_is_course_ = false;
       current_visual_standoff_ = visual_approach_standoff_;
@@ -523,6 +532,7 @@ class BlueGoalNavigator {
     const double syaw = std::sqrt(std::max(0.0, msg->pose.covariance[35]));
     localization_good_ = std::max(sx, sy) <= max_localization_position_stddev_ &&
                          syaw <= max_localization_yaw_stddev_;
+    if (localization_good_) last_localization_good_time_ = ros::Time::now();
     localization_position_stddev_ = std::max(sx, sy);
     localization_yaw_stddev_ = syaw;
   }
@@ -597,11 +607,20 @@ class BlueGoalNavigator {
       return false;
     }
     if (require_localization_ && (!have_amcl_ || !localization_good_)) {
-      std::ostringstream stream;
-      stream << "AMCL not converged (position_std=" << localization_position_stddev_
-             << ", yaw_std=" << localization_yaw_stddev_ << ")";
-      *reason = stream.str();
-      return false;
+      // A dynamic obstacle can briefly inflate AMCL covariance mid-drive. While a
+      // mission is running, tolerate a spike that follows a good pose within 1.5 s
+      // instead of cancelling the goal and hard-stopping back to WAIT_SYSTEM.
+      const bool mission_running = state_ != State::IDLE && state_ != State::WAIT_SYSTEM;
+      const bool recent_good =
+          have_amcl_ && !last_localization_good_time_.isZero() &&
+          (ros::Time::now() - last_localization_good_time_).toSec() <= 1.5;
+      if (!(mission_running && recent_good)) {
+        std::ostringstream stream;
+        stream << "AMCL not converged (position_std=" << localization_position_stddev_
+               << ", yaw_std=" << localization_yaw_stddev_ << ")";
+        *reason = stream.str();
+        return false;
+      }
     }
     if (require_gimbal_ && (!gimbal_connected_ || !gimbal_ready_)) {
       *reason = "waiting for required gimbal serial and both servos";
@@ -665,29 +684,17 @@ class BlueGoalNavigator {
     if (estimateTarget(*msg, &estimate)) addEstimate(estimate);
   }
 
-  bool canAnchorLockedTarget(const TargetEstimate& estimate,
-                             const maze_planner::Point2& robot) const {
-    if (!target_locked_ || locked_target_.wall_valid || !estimate.wall_valid) return false;
-    const auto previous = lockedTargetPoint() - robot;
-    const auto current = maze_planner::Point2(estimate.x, estimate.y) - robot;
-    return std::abs(yawDifference(std::atan2(previous.y, previous.x),
-                                  std::atan2(current.y, current.x))) <= .25;
-  }
-
-  bool canRefineLockedTarget(const TargetEstimate& estimate) const {
-    return target_locked_ && maze_planner::canRefineSameWallTarget(
-        locked_target_.wall_valid, lockedTargetPoint(), locked_target_.outward,
-        locked_target_.range, estimate.wall_valid, {estimate.x, estimate.y},
-        estimate.outward, estimate.range);
+  static maze_planner::TargetTrackSample toTrackSample(const TargetEstimate& estimate) {
+    return {{estimate.x, estimate.y}, estimate.outward, estimate.range, estimate.wall_valid};
   }
 
   void addEstimate(const TargetEstimate& estimate, const maze_planner::Point2& robot = {}) {
-    const maze_planner::Point2 point(estimate.x, estimate.y);
-    if (competition_mode_ && target_locked_ &&
-        maze_planner::norm(point - lockedTargetPoint()) >
-            maze_planner::FinishTargetVerification::kAssociationRadius &&
-        !canAnchorLockedTarget(estimate, robot) &&
-        !canRefineLockedTarget(estimate)) return;
+    if (competition_mode_ && target_locked_) {
+      const auto decision = maze_planner::classifyTargetUpdate(
+          toTrackSample(locked_target_), toTrackSample(estimate), robot,
+          maze_planner::FinishTargetVerification::kAssociationRadius);
+      if (decision == maze_planner::TargetUpdateDecision::Reject) return;
+    }
     if (!estimates_.empty() && estimate.stamp <= estimates_.back().stamp) return;
     if (competition_mode_ && target_locked_) verification_.seen(estimate.stamp);
     target_pose_valid_ = true;
@@ -1249,11 +1256,35 @@ class BlueGoalNavigator {
     setState(State::OBSERVE, "holding base for gimbal sweep");
   }
 
+  // =========================================================================
+  // Competition Mode (frontier corridor exploration + finish-entrance handoff)
+  // =========================================================================
+
+  void updateRobotYawRate(double yaw, const ros::Time& now) {
+    if (last_pose_time_.isZero()) {
+      last_robot_yaw_ = yaw;
+      last_pose_time_ = now;
+      return;
+    }
+    const double dt = (now - last_pose_time_).toSec();
+    if (dt >= 0.03 && dt <= 0.30) {
+      const double inst = std::fabs(yawDifference(last_robot_yaw_, yaw)) / dt;
+      robot_yaw_rate_abs_ = 0.5 * robot_yaw_rate_abs_ + 0.5 * inst;
+      last_robot_yaw_ = yaw;
+      last_pose_time_ = now;
+    } else if (dt > 0.30) {
+      robot_yaw_rate_abs_ = 0.0;
+      last_robot_yaw_ = yaw;
+      last_pose_time_ = now;
+    }
+  }
+
   void runCompetition() {
     double x = 0, y = 0, yaw = 0;
     if (!robotPose(&x, &y, &yaw)) return;
     const maze_planner::Point2 robot(x, y);
     const ros::Time now = ros::Time::now();
+    updateRobotYawRate(yaw, now);
     if (!explorer_started_) {
       explorer_.reset(std::isfinite(origin_start_.x) && std::isfinite(origin_start_.y)
                           ? origin_start_ : robot);
@@ -1287,31 +1318,33 @@ class BlueGoalNavigator {
         verification_.reset();
         verification_.seen(estimates_.back().stamp);
       } else {
+        using Decision = maze_planner::TargetUpdateDecision;
+        const auto decision = maze_planner::classifyTargetUpdate(
+            toTrackSample(locked_target_), toTrackSample(stable), robot,
+            maze_planner::FinishTargetVerification::kAssociationRadius);
         const double shift = maze_planner::norm(
             maze_planner::Point2(stable.x, stable.y) - lockedTargetPoint());
         const bool nearby = shift <= maze_planner::FinishTargetVerification::kAssociationRadius;
-        const bool anchor_upgrade = canAnchorLockedTarget(stable, robot);
-        const bool wall_refine = !nearby && canRefineLockedTarget(stable);
-        if (anchor_upgrade || wall_refine ||
-            (nearby && (stable.wall_valid || !locked_target_.wall_valid))) {
-          if (anchor_upgrade || wall_refine) {
-            ROS_INFO("Blue target %s at (%.2f, %.2f), shifted %.2f m (range %.2f -> %.2f m)",
-                     anchor_upgrade ? "anchored to wall" : "refined on wall",
-                     stable.x, stable.y, shift, locked_target_.range, stable.range);
-            rejected_entrances_.clear();
-            verification_.reset();
-            verification_.seen(estimates_.back().stamp);
-            entrance_unavailable_since_ = ros::Time();
-            last_approach_update_ = ros::Time();
-            if (!nearby && goal_active_ && goal_kind_ == GoalKind::APPROACH &&
-                (anchor_upgrade || move_base_.getState().isDone())) {
-              // Cancel only on optical->wall anchor; if already done at the old
-              // entrance, clear goal_active_ so runEntrance sends the refined goal.
-              if (anchor_upgrade && !move_base_.getState().isDone()) move_base_.cancelGoal();
-              goal_active_ = false;
-              goal_kind_ = GoalKind::NONE;
-            }
+        if (decision == Decision::AnchorToWall || decision == Decision::RefineOnWall) {
+          const bool anchor_upgrade = decision == Decision::AnchorToWall;
+          ROS_INFO("Blue target %s at (%.2f, %.2f), shifted %.2f m (range %.2f -> %.2f m)",
+                   anchor_upgrade ? "anchored to wall" : "refined on wall",
+                   stable.x, stable.y, shift, locked_target_.range, stable.range);
+          rejected_entrances_.clear();
+          verification_.reset();
+          verification_.seen(estimates_.back().stamp);
+          entrance_unavailable_since_ = ros::Time();
+          last_approach_update_ = ros::Time();
+          if (!nearby && goal_active_ && goal_kind_ == GoalKind::APPROACH &&
+              (anchor_upgrade || move_base_.getState().isDone())) {
+            // Cancel only on optical->wall anchor; if already done at the old
+            // entrance, clear goal_active_ so runEntrance sends the refined goal.
+            if (anchor_upgrade && !move_base_.getState().isDone()) move_base_.cancelGoal();
+            goal_active_ = false;
+            goal_kind_ = GoalKind::NONE;
           }
+          locked_target_ = stable;
+        } else if (decision == Decision::Smooth) {
           locked_target_ = stable;
         }
       }
@@ -1328,8 +1361,17 @@ class BlueGoalNavigator {
     }
 
     if (target_locked_) {
-      const auto grid = activeGrid(robot, yaw);
-      if (runEntrance(grid, robot, yaw, now)) return;
+      const bool search_active = goal_active_ && goal_kind_ == GoalKind::SEARCH;
+      const bool search_plan_failing = !plan_failure_since_.isZero() &&
+          (now - last_plan_failure_).toSec() <= 1.5;
+      const bool defer_mid_turn = search_active &&
+          maze_planner::shouldDeferApproachPreemption(
+              maze_planner::norm(lockedTargetPoint() - robot),
+              robot_yaw_rate_abs_, search_plan_failing);
+      if (!defer_mid_turn) {
+        const auto grid = activeGrid(robot, yaw);
+        if (runEntrance(grid, robot, yaw, now)) return;
+      }
     }
 
     if (!last_search_check_.isZero() && (now - last_search_check_).toSec() < .5) return;
@@ -1402,6 +1444,7 @@ class BlueGoalNavigator {
     have_entrance_goal_ = false;
     verification_.reset();
     entrance_unavailable_since_ = ros::Time();
+    plan_stalled_entrances_ = 0;
     target_reacquire_after_ = now + ros::Duration(2.0);
     last_search_check_ = ros::Time();
     setState(State::SEARCH, reason);
@@ -1425,10 +1468,12 @@ class BlueGoalNavigator {
           (now - last_plan_failure_).toSec() <= 1.5;
       const double no_progress = (now - approach_progress_time_).toSec();
       const bool stalled = !action.isDone() && plan_failing &&
-          (now - plan_failure_since_).toSec() >= 3.0 && no_progress >= 3.5;
-      if (stalled)
+          (now - plan_failure_since_).toSec() >= 1.8 && no_progress >= 2.0;
+      if (stalled) {
+        ++plan_stalled_entrances_;
         ROS_WARN("Approach entrance (%.2f, %.2f) stalled with continuous invalid plans",
                  current.x, current.y);
+      }
       const bool occupied = !grid.footprintClear(
           current, current_approach_yaw_, footprint_, planner_collision_padding_);
       if (!occupied && action == actionlib::SimpleClientGoalState::SUCCEEDED) {
@@ -1451,13 +1496,18 @@ class BlueGoalNavigator {
           return releaseEntrance(now, "false blue target suppressed; exploring again");
         }
       } else if (!occupied && !stalled && !action.isDone() &&
-                 (now - goal_sent_time_).toSec() <= (alternate_view ? 4.0 : search_goal_timeout_)) {
+                 (now - goal_sent_time_).toSec() <= (alternate_view ? 5.0 : search_goal_timeout_)) {
         if (plan_failing && !made_progress)
           setState(State::APPROACH, "waiting for a clear path to blue-marker entrance");
         else
           setState(State::APPROACH, "navigating to blue-marker entrance");
         if (alternate_view || !verification_.seenAfter(goal_sent_time_) ||
             (now - last_approach_update_).toSec() < goal_update_period_) return true;
+        if (maze_planner::shouldDeferApproachPreemption(
+                maze_planner::norm(lockedTargetPoint() - robot),
+                robot_yaw_rate_abs_, false)) {
+          return true;
+        }
         refreshing_entrance = true;
       } else if (alternate_view && !stalled) {
         return releaseEntrance(now, "alternate observation entrance unreachable; exploring again");
@@ -1471,9 +1521,11 @@ class BlueGoalNavigator {
       }
     }
 
-    if (rejected_entrances_.size() >= 4) {
+    if (rejected_entrances_.size() >= 4 || plan_stalled_entrances_ >= 2) {
       if (have_entrance_goal_) explorer_.visit(current);
-      return releaseEntrance(now, "four entrances failed; exploring from another view");
+      return releaseEntrance(now, plan_stalled_entrances_ >= 2
+          ? "entrances unplannable; exploring from another view"
+          : "four entrances failed; exploring from another view");
     }
 
     maze_planner::Point2 entrance;
@@ -1481,7 +1533,7 @@ class BlueGoalNavigator {
     if (maze_planner::selectFinishEntrance(grid, wall, footprint_, rejected_entrances_, &entrance,
           planner_collision_padding_, &robot, robot_yaw, verification_.needsAlternateView(),
           &map_, true)) {
-      if (entrance_max_oblique_rad_ > 0.0) {
+      if (entrance_max_oblique_rad_ > 0.0 && !verification_.needsAlternateView()) {
         yaw = maze_planner::selectClearObliqueEntranceYaw(
             grid, wall, entrance, robot, entrance_max_oblique_rad_,
             footprint_, planner_collision_padding_);
@@ -1498,7 +1550,6 @@ class BlueGoalNavigator {
         return true;
       }
       if (state_ == State::OBSERVE) publishObservationTurn(0.0);
-      if (goal_active_ && !refreshing_entrance) move_base_.cancelGoal();
       have_entrance_goal_ = true;
       current_approach_goal_ = {entrance.x, entrance.y};
       current_approach_yaw_ = yaw;
@@ -1519,6 +1570,11 @@ class BlueGoalNavigator {
     if (refreshing_entrance) {
       last_approach_update_ = now;
       return true;
+    }
+    if (goal_active_ && goal_kind_ == GoalKind::SEARCH) {
+      // Target entrance is not yet reachable/clear; keep executing the healthy
+      // SEARCH exploration goal rather than canceling it and stopping in place.
+      return false;
     }
     if (goal_active_) move_base_.cancelGoal();
     goal_active_ = false;
@@ -1596,6 +1652,10 @@ class BlueGoalNavigator {
     estimate->x = hit.x;
     estimate->y = hit.y;
   }
+
+  // =========================================================================
+  // Legacy Non-Competition Mode (preserved for standalone/mock compatibility)
+  // =========================================================================
 
   void handleSearchState() {
     if (target_visible_) return;
@@ -1850,9 +1910,12 @@ class BlueGoalNavigator {
   bool competition_mode_{false}, explorer_started_{false}, target_locked_{false};
   nav_msgs::OccupancyGrid::ConstPtr costmap_;
   ros::Time costmap_received_, last_search_check_, entrance_unavailable_since_;
-  ros::Time observe_since_, target_reacquire_after_;
+  ros::Time observe_since_, target_reacquire_after_, last_pose_time_;
   ros::Time plan_failure_since_, last_plan_failure_, frontier_progress_time_;
   ros::Time approach_progress_time_;
+  ros::Time last_localization_good_time_;
+  double last_robot_yaw_{0.0}, robot_yaw_rate_abs_{0.0};
+  int plan_stalled_entrances_{0};
   maze_planner::Point2 frontier_progress_pose_, approach_progress_pose_;
   maze_planner::FinishTargetVerification verification_;
   maze_planner::FalseFinishTargets false_targets_;

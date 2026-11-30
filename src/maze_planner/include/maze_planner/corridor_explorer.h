@@ -106,6 +106,61 @@ class CorridorGrid {
   std::vector<int8_t> cost;
 };
 
+inline std::array<int, 8> gridNeighbors(const CorridorGrid& grid, int i) {
+  const int x = i % grid.width, y = i / grid.width;
+  return {{grid.index(x - 1, y), grid.index(x + 1, y), grid.index(x, y - 1),
+           grid.index(x, y + 1), grid.index(x - 1, y - 1), grid.index(x + 1, y - 1),
+           grid.index(x - 1, y + 1), grid.index(x + 1, y + 1)}};
+}
+
+template <typename PassableFn>
+inline std::vector<double> geodesicDistances(
+    const CorridorGrid& grid, const std::vector<int>& seeds, PassableFn passable,
+    double limit = std::numeric_limits<double>::infinity()) {
+  std::vector<double> distance(grid.cost.size(), std::numeric_limits<double>::infinity());
+  if (!grid.valid() || !(limit > 0.0)) return distance;
+  using Entry = std::pair<double, int>;
+  std::priority_queue<Entry, std::vector<Entry>, std::greater<Entry>> queue;
+  for (int seed : seeds) {
+    if (seed < 0 || seed >= static_cast<int>(grid.cost.size())) continue;
+    if (distance[seed] == 0.0) continue;
+    distance[seed] = 0.0;
+    queue.emplace(0.0, seed);
+  }
+  while (!queue.empty()) {
+    const auto entry = queue.top();
+    queue.pop();
+    if (entry.first != distance[entry.second]) continue;
+    const auto adjacent = gridNeighbors(grid, entry.second);
+    for (std::size_t k = 0; k < adjacent.size(); ++k) {
+      const int i = adjacent[k];
+      if (!passable(i)) continue;
+      if (k >= 4 && (!passable(adjacent[(k - 4) % 2]) || !passable(adjacent[k / 2])))
+        continue;
+      const double d = entry.first + grid.resolution * (k < 4 ? 1.0 : std::sqrt(2.0));
+      if (d < distance[i] && d <= limit) {
+        distance[i] = d;
+        queue.emplace(d, i);
+      }
+    }
+  }
+  return distance;
+}
+
+inline std::vector<double> obstacleClearanceMap(const CorridorGrid& grid, double limit) {
+  if (!grid.valid() || !(limit > 0.0)) {
+    return std::vector<double>(grid.cost.size(), std::numeric_limits<double>::infinity());
+  }
+  std::vector<int> obstacles;
+  for (int i = 0; i < grid.width * grid.height; ++i) {
+    if (grid.lethal(i) || i % grid.width == 0 || i % grid.width == grid.width - 1 ||
+        i / grid.width == 0 || i / grid.width == grid.height - 1) {
+      obstacles.push_back(i);
+    }
+  }
+  return geodesicDistances(grid, obstacles, [](int i) { return i >= 0; }, limit);
+}
+
 class CorridorExplorer {
  public:
   void reset(const Point2& start) {
@@ -125,15 +180,18 @@ class CorridorExplorer {
               const std::vector<Point2>* footprint = nullptr,
               double padding = 0.0) const {
     if (!grid.valid()) return false;
-    std::vector<int> obstacles;
-    for (int i = 0; i < grid.width * grid.height; ++i)
-      if (grid.lethal(i) || i % grid.width == 0 || i % grid.width == grid.width - 1 ||
-          i / grid.width == 0 || i / grid.width == grid.height - 1) obstacles.push_back(i);
-    const auto clearance = distances(grid, obstacles, nullptr, 1.5);
-    const auto from_robot = distances(grid, {grid.cell(robot)}, &clearance);
+    const auto clearance = obstacleClearanceMap(grid, 1.5);
+    const auto passable = [&](int i) {
+      return i >= 0 && !grid.lethal(i) && grid.cost[i] < 99 && clearance[i] >= .28;
+    };
+    const int robot_cell = grid.cell(robot);
+    const auto from_robot = (robot_cell >= 0 && !grid.lethal(robot_cell))
+        ? geodesicDistances(grid, {robot_cell}, passable)
+        : std::vector<double>(grid.cost.size(), std::numeric_limits<double>::infinity());
     const int start = grid.cell(start_);
-    auto from_start = distances(grid, {start}, &clearance);
-    if (start < 0 || grid.lethal(start)) from_start = from_robot;
+    const auto from_start = (start >= 0 && !grid.lethal(start))
+        ? geodesicDistances(grid, {start}, passable)
+        : from_robot;
     const int previous = advance_past ? grid.cell(*advance_past) : -1;
     double score = -std::numeric_limits<double>::infinity();
     int best = -1;
@@ -176,7 +234,7 @@ class CorridorExplorer {
     int behind = target;
     for (int step = 0; step < std::ceil(.35 / grid.resolution); ++step) {
       int next = behind;
-      for (const int id : neighbors(grid, behind)) {
+      for (const int id : gridNeighbors(grid, behind)) {
         if (id >= 0 && from_robot[id] < from_robot[next]) next = id;
       }
       if (next == behind) break;
@@ -186,60 +244,39 @@ class CorridorExplorer {
     return std::atan2(direction.y, direction.x);
   }
 
-  static std::array<int, 8> neighbors(const CorridorGrid& grid, int i) {
-    const int x = i % grid.width, y = i / grid.width;
-    return {{grid.index(x - 1, y), grid.index(x + 1, y), grid.index(x, y - 1),
-             grid.index(x, y + 1), grid.index(x - 1, y - 1), grid.index(x + 1, y - 1),
-             grid.index(x - 1, y + 1), grid.index(x + 1, y + 1)}};
-  }
-
-  static std::vector<double> distances(const CorridorGrid& grid, const std::vector<int>& seeds,
-                                       const std::vector<double>* clearance,
-                                       double limit = std::numeric_limits<double>::infinity()) {
-    using Entry = std::pair<double, int>;
-    std::priority_queue<Entry, std::vector<Entry>, std::greater<Entry>> queue;
-    std::vector<double> distance(grid.cost.size(), std::numeric_limits<double>::infinity());
-    for (int seed : seeds) {
-      if (seed < 0 || (clearance && grid.lethal(seed))) continue;
-      distance[seed] = 0;
-      queue.emplace(0, seed);
-    }
-    const auto passable = [&](int i) {
-      return i >= 0 && (!clearance ||
-             (!grid.lethal(i) && grid.cost[i] < 99 && (*clearance)[i] >= .28));
-    };
-    while (!queue.empty()) {
-      const auto entry = queue.top();
-      queue.pop();
-      if (entry.first != distance[entry.second]) continue;
-      const auto adjacent = neighbors(grid, entry.second);
-      for (std::size_t k = 0; k < adjacent.size(); ++k) {
-        const int i = adjacent[k];
-        if (!passable(i)) continue;
-        if (k >= 4 && (!passable(adjacent[(k - 4) % 2]) || !passable(adjacent[k / 2])))
-          continue;
-        const double d = entry.first + grid.resolution * (k < 4 ? 1.0 : std::sqrt(2.0));
-        if (d < distance[i] && d <= limit) {
-          distance[i] = d;
-          queue.emplace(d, i);
-        }
-      }
-    }
-    return distance;
-  }
-
   Point2 start_;
   std::vector<Point2> visited_, track_;
 };
 
-inline std::vector<bool> reachableMask(const CorridorGrid& grid, const Point2& robot) {
+inline double footprintMinHalfSpan(const std::vector<Point2>& footprint) {
+  if (footprint.size() < 3) return 0.0;
+  double xmin = footprint.front().x, xmax = xmin;
+  double ymin = footprint.front().y, ymax = ymin;
+  for (const auto& p : footprint) {
+    xmin = std::min(xmin, p.x);
+    xmax = std::max(xmax, p.x);
+    ymin = std::min(ymin, p.y);
+    ymax = std::max(ymax, p.y);
+  }
+  return 0.5 * std::min(xmax - xmin, ymax - ymin);
+}
+
+inline std::vector<bool> reachableMask(const CorridorGrid& grid, const Point2& robot,
+                                       double min_clearance = 0.0) {
   if (!grid.valid()) return {};
   std::vector<bool> visited(grid.cost.size(), false);
   const int start = grid.cell(robot);
   if (grid.lethal(start)) return visited;
+  const std::vector<double> clearance =
+      min_clearance > 0.0 ? obstacleClearanceMap(grid, min_clearance + grid.resolution)
+                          : std::vector<double>();
   std::queue<int> pending;
   const auto enqueue = [&](int i) {
     if (grid.lethal(i) || grid.cost[i] >= 99 || visited[i]) return;
+    if (min_clearance > 0.0 && clearance[i] < min_clearance &&
+        norm(grid.center(i) - robot) > 0.35) {
+      return;
+    }
     visited[i] = true;
     pending.push(i);
   };
@@ -262,6 +299,22 @@ inline std::vector<bool> reachableMask(const CorridorGrid& grid, const Point2& r
   return visited;
 }
 
+// Defer preempting a healthy move_base goal for a distant blue target while the
+// robot is actively rounding a turn, preventing mid-turn TEB resets and full
+// stops triggered by noisy long-range optical locks.
+inline bool shouldDeferApproachPreemption(double robot_to_target,
+                                          double robot_yaw_rate_abs,
+                                          bool search_plan_failing,
+                                          double min_defer_range = 2.5,
+                                          double turn_rate_threshold = 0.35) {
+  if (search_plan_failing || !std::isfinite(robot_to_target) ||
+      !std::isfinite(robot_yaw_rate_abs)) {
+    return false;
+  }
+  return robot_to_target > min_defer_range &&
+         robot_yaw_rate_abs > turn_rate_threshold;
+}
+
 inline bool selectFinishEntrance(const CorridorGrid& grid, const WallObservation& wall,
                                  const std::vector<Point2>& footprint,
                                  const std::vector<Point2>& failed, Point2* goal,
@@ -271,7 +324,10 @@ inline bool selectFinishEntrance(const CorridorGrid& grid, const WallObservation
                                  bool require_reachable = false) {
   if (!grid.valid()) return false;
   const bool check_reachable = require_reachable && robot;
-  const auto reachable = check_reachable ? reachableMask(grid, *robot) : std::vector<bool>();
+  const double pass_clearance =
+      std::max(0.0, footprintMinHalfSpan(footprint) + padding - grid.resolution);
+  const auto reachable =
+      check_reachable ? reachableMask(grid, *robot, pass_clearance) : std::vector<bool>();
   const CorridorGrid static_grid(static_map ? *static_map : nav_msgs::OccupancyGrid());
   if (static_map && !static_grid.valid()) return false;
   const Point2 tangent(-wall.outward.y, wall.outward.x);
@@ -297,7 +353,7 @@ inline bool selectFinishEntrance(const CorridorGrid& grid, const WallObservation
         const auto offset = p - *robot;
         const double distance = norm(offset);
         if (distance < .55 && dot(offset, {std::cos(robot_yaw), std::sin(robot_yaw)}) <
-                                  -.5 * distance) continue;
+                                  -.25 * distance) continue;
       }
       if (grid.footprintClear(p, yaw, footprint, padding)) {
         *goal = p;
@@ -387,6 +443,48 @@ inline bool canRefineSameWallTarget(bool locked_wall_valid,
   const Point2 tangent(-locked_outward.y, locked_outward.x);
   const double tangent_shift = std::fabs(dot(delta, tangent));
   return normal_shift <= 0.25 && tangent_shift <= 1.20;
+}
+
+struct TargetTrackSample {
+  Point2 position;
+  Point2 outward;
+  double range{std::numeric_limits<double>::infinity()};
+  bool wall_valid{false};
+};
+
+enum class TargetUpdateDecision {
+  Reject,        // Outside association radius and not a valid anchor/refinement
+  ObserveOnly,   // Within radius, optical-only against a wall-anchored lock
+  Smooth,        // Within radius; safe to smooth the locked estimate in place
+  AnchorToWall,  // Optical-only lock upgraded to a lidar/map wall anchor
+  RefineOnWall,  // Significantly closer wall observation on the same wall plane
+};
+
+// Unified target-lock association and upgrade rule used by both observation
+// filtering and competition target-lock updates.
+inline TargetUpdateDecision classifyTargetUpdate(const TargetTrackSample& locked,
+                                                 const TargetTrackSample& candidate,
+                                                 const Point2& robot,
+                                                 double association_radius = 0.55) {
+  if (!locked.wall_valid && candidate.wall_valid) {
+    const Point2 previous = locked.position - robot;
+    const Point2 current = candidate.position - robot;
+    const double bearing_diff = std::atan2(
+        std::sin(std::atan2(current.y, current.x) - std::atan2(previous.y, previous.x)),
+        std::cos(std::atan2(current.y, current.x) - std::atan2(previous.y, previous.x)));
+    if (std::fabs(bearing_diff) <= 0.25) return TargetUpdateDecision::AnchorToWall;
+  }
+  if (norm(candidate.position - locked.position) <= association_radius) {
+    return (candidate.wall_valid || !locked.wall_valid)
+        ? TargetUpdateDecision::Smooth
+        : TargetUpdateDecision::ObserveOnly;
+  }
+  if (canRefineSameWallTarget(locked.wall_valid, locked.position, locked.outward,
+                              locked.range, candidate.wall_valid, candidate.position,
+                              candidate.outward, candidate.range)) {
+    return TargetUpdateDecision::RefineOnWall;
+  }
+  return TargetUpdateDecision::Reject;
 }
 
 }  // namespace maze_planner

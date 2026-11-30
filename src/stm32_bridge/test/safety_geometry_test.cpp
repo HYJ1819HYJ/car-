@@ -32,38 +32,69 @@ TEST(SafetyGeometry, ExactTurnAllowsPointOutsideSweptRectangle) {
 }
 
 TEST(SafetyGeometry, FrontLimitedRotationKeepsYawAndChecksTheOriginalSweep) {
+  // Tiny forward creep inside the slow zone becomes pure rotation.
   double v = .01, w = -.45;
-  const double front_clearance = .22;
-  ASSERT_TRUE(front_clearance < .60 && stm32_bridge::keepFrontLimitedRotation(v,w));
-  EXPECT_DOUBLE_EQ(v,0.0);
-  EXPECT_DOUBLE_EQ(w,-.45);
-  EXPECT_FALSE(trajectoryIntersects({{.57,0}},kCar,v,w,.60,.02));
-  v = .04;
-  EXPECT_FALSE(stm32_bridge::keepFrontLimitedRotation(v,w));
-}
-
-TEST(SafetyGeometry, CloseWallTurnInPlacePreservesYawAndLeavesMidRangeArcsIntact) {
-  // Very close to east wall (fd=0.16m <= 0.12+0.10) with turn-dominated TEB command
-  // (attempt-22: v=0.09, w=-0.36): sheds tiny creep so rotation is not crushed by front_slow.
-  double v = 0.09, w = -0.36;
-  EXPECT_TRUE(stm32_bridge::keepCloseWallTurnInPlace(0.16, 0.12, v, w));
+  ASSERT_TRUE(stm32_bridge::keepFrontLimitedRotation(.22, .12, .45, v, w));
   EXPECT_DOUBLE_EQ(v, 0.0);
-  EXPECT_DOUBLE_EQ(w, -0.36);
+  EXPECT_DOUBLE_EQ(w, -.45);
+  EXPECT_FALSE(trajectoryIntersects({{.57, 0}}, kCar, v, w, .60, .02));
 
-  // Mid-range clearance (fd=0.30m > 0.22m): keeps curvature-preserving front_slow intact.
-  v = 0.09;
-  EXPECT_FALSE(stm32_bridge::keepCloseWallTurnInPlace(0.30, 0.12, v, w));
-  EXPECT_DOUBLE_EQ(v, 0.09);
+  // Outside the slow zone: untouched.
+  v = .01;
+  EXPECT_FALSE(stm32_bridge::keepFrontLimitedRotation(.55, .12, .45, v, w));
+  EXPECT_DOUBLE_EQ(v, .01);
 
-  // Forward-dominated or gentle steering (e.g. terminal visual landing v=0.10, w=0.12): untouched.
-  v = 0.10;
-  EXPECT_FALSE(stm32_bridge::keepCloseWallTurnInPlace(0.16, 0.12, v, 0.12));
-  EXPECT_DOUBLE_EQ(v, 0.10);
+  // Mid-range clearance (0.30m > stop+0.10) with larger creep: keeps curvature-preserving slow.
+  v = .09;
+  EXPECT_FALSE(stm32_bridge::keepFrontLimitedRotation(.30, .12, .45, v, -.36));
+  EXPECT_DOUBLE_EQ(v, .09);
 
-  // Faster curved approach (v=0.20, w=-0.60): untouched.
-  v = 0.20;
-  EXPECT_FALSE(stm32_bridge::keepCloseWallTurnInPlace(0.16, 0.12, v, -0.60));
-  EXPECT_DOUBLE_EQ(v, 0.20);
+  // Very close to a wall (0.16m <= stop+0.10) with turn-dominated command: sheds creep.
+  v = .09;
+  w = -.36;
+  EXPECT_TRUE(stm32_bridge::keepFrontLimitedRotation(.16, .12, .45, v, w));
+  EXPECT_DOUBLE_EQ(v, 0.0);
+  EXPECT_DOUBLE_EQ(w, -.36);
+
+  // Forward-dominated or gentle steering near wall (e.g. terminal landing): untouched.
+  v = .10;
+  EXPECT_FALSE(stm32_bridge::keepFrontLimitedRotation(.16, .12, .45, v, .12));
+  EXPECT_DOUBLE_EQ(v, .10);
+
+  // Faster near-wall turn sheds creep instead of being slowed to a standstill.
+  v = .20;
+  w = -.60;
+  EXPECT_TRUE(stm32_bridge::keepFrontLimitedRotation(.16, .12, .45, v, w));
+  EXPECT_DOUBLE_EQ(v, 0.0);
+  EXPECT_DOUBLE_EQ(w, -.60);
+
+  // Deadlock point just outside stop distance: keep the turn command as rotation.
+  v = .25;
+  w = .50;
+  EXPECT_TRUE(stm32_bridge::keepFrontLimitedRotation(.125, .12, .45, v, w));
+  EXPECT_DOUBLE_EQ(v, 0.0);
+  EXPECT_DOUBLE_EQ(w, .50);
+
+  // Even at/below stop distance, a strong turn may rotate if the sweep is clear.
+  v = .20;
+  w = -.60;
+  EXPECT_TRUE(stm32_bridge::keepFrontLimitedRotation(.11, .12, .45, v, w));
+  EXPECT_DOUBLE_EQ(v, 0.0);
+  EXPECT_DOUBLE_EQ(w, -.60);
+
+  // Gentle curve near a wall: |w| < 1.2*v, so the proportional guard stays in charge.
+  v = .35;
+  w = -.30;
+  EXPECT_FALSE(stm32_bridge::keepFrontLimitedRotation(.16, .12, .45, v, w));
+  EXPECT_DOUBLE_EQ(v, .35);
+  EXPECT_DOUBLE_EQ(w, -.30);
+
+  // Straight terminal landing: forward motion is preserved.
+  v = .10;
+  w = .12;
+  EXPECT_FALSE(stm32_bridge::keepFrontLimitedRotation(.14, .12, .45, v, w));
+  EXPECT_DOUBLE_EQ(v, .10);
+  EXPECT_DOUBLE_EQ(w, .12);
 }
 
 TEST(SafetyGeometry, ControlledReverseKeepsCurvatureAndStopsOnSideRearCollision) {

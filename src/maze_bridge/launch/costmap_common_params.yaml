@@ -8,8 +8,12 @@ footprint_padding: 0.01
 
 obstacle_layer:
   enabled: true
-  obstacle_range: 4.0
-  raytrace_range: 5.0
+  # Overwrite only observed cells (FREE/LETHAL); unobserved cells stay
+  # NO_INFORMATION so static_layer and blind spots remain intact while
+  # live laser rays clear moved obstacles that were baked into /map.
+  combination_method: 0
+  obstacle_range: 4.5
+  raytrace_range: 4.3
   footprint_clearing_enabled: true
   max_obstacle_height: 2.0
   observation_sources: laser_scan
@@ -26,8 +30,8 @@ obstacle_layer:
     observation_persistence: 0.30
     expected_update_rate: 0.20
     inf_is_valid: true
-    obstacle_range: 4.0
-    raytrace_range: 5.0
+    obstacle_range: 4.5
+    raytrace_range: 4.3
     min_obstacle_height: 0.0
     max_obstacle_height: 2.0
 

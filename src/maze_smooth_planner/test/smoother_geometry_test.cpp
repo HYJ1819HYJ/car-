@@ -351,3 +351,106 @@ TEST(FootprintSearch, MockRaceNarrowPassageSnapshotsRespectPlanningBudget) {
     }
   }
 }
+
+TEST(FootprintSearch, ShorterImpassableRightSlitReroutesFastToWiderLeftCorridor) {
+  auto map = freeMap();
+  // Southbound corridor: West wall x < -1.20 (robot's right), East wall x > 1.20 (robot's left).
+  // Center box x in [-0.78, +0.10], y in [-0.40, +0.40] leaves a 0.42 m right slit
+  // (passable for a 0.15 m rear inscribed radius, impassable for the 0.48 m+padding body)
+  // and a 1.10 m wide left corridor.
+  for (unsigned int y = 0; y < map.getSizeInCellsY(); ++y) {
+    for (unsigned int x = 0; x < map.getSizeInCellsX(); ++x) {
+      double wx, wy;
+      map.mapToWorld(x, y, wx, wy);
+      const bool outer_wall = wx < -1.20 || wx > 1.20;
+      const bool box = wx >= -0.78 && wx <= 0.10 && wy >= -0.40 && wy <= 0.40;
+      if (outer_wall || box) {
+        map.setCost(x, y, costmap_2d::LETHAL_OBSTACLE);
+      }
+    }
+  }
+  const Pose start{-0.90, 1.40, -M_PI / 2};
+  const Pose goal{-0.90, -1.40, -M_PI / 2};
+  Config cfg;
+  cfg.replan_compute_ms = 200.0;
+  cfg.allow_reverse = true;
+  std::vector<Pose> out;
+  const auto t0 = std::chrono::steady_clock::now();
+  ASSERT_TRUE(footprintReplan(start, goal, map, body(), cfg, out));
+  const double ms = std::chrono::duration<double, std::milli>(
+      std::chrono::steady_clock::now() - t0).count();
+  EXPECT_LT(ms, 150.0);
+  EXPECT_TRUE(pathFree(out, map, body(), cfg.collision_padding));
+  // Verify the route went around the wider East/Left corridor (x > +0.35), not through the right slit.
+  double max_x = -1e9;
+  for (const auto& p : out) max_x = std::max(max_x, p.x);
+  EXPECT_GT(max_x, 0.35);
+}
+
+TEST(FootprintSearch, FitsObliqueSlotBetweenTwoBoxesWithinPlanningBudget) {
+  auto map = freeMap();
+  const double yaw = -67.0 * M_PI / 180.0;
+  const double ux = std::cos(yaw), uy = std::sin(yaw);
+  // Two boxes meet the outer walls, leaving a single 0.62 m slot.
+  for (unsigned int y = 0; y < map.getSizeInCellsY(); ++y) {
+    for (unsigned int x = 0; x < map.getSizeInCellsX(); ++x) {
+      double wx, wy;
+      map.mapToWorld(x, y, wx, wy);
+      const double along = ux * wx + uy * wy;
+      const double across = -uy * wx + ux * wy;
+      if (std::abs(across) >= 0.90 ||
+          (std::abs(along) <= 0.90 && std::abs(across) >= 0.31)) {
+        map.setCost(x, y, costmap_2d::LETHAL_OBSTACLE);
+      }
+    }
+  }
+  auto outline = body();
+  for (auto& point : outline) point.y = std::copysign(0.245, point.y);
+  const Pose start{-1.30 * ux, -1.30 * uy, yaw};
+  const Pose goal{1.30 * ux, 1.30 * uy, yaw};
+  Config cfg;
+  cfg.replan_compute_ms = 120.0;
+  ASSERT_TRUE(pathFree({start, goal}, map, outline, cfg.collision_padding));
+  for (int heading = 0; heading < 8; ++heading) {
+    ASSERT_FALSE(poseFree({0.0, 0.0, heading * M_PI / 4}, map, outline, cfg.collision_padding));
+  }
+  std::vector<Pose> out;
+  const auto t0 = std::chrono::steady_clock::now();
+  ASSERT_TRUE(footprintReplan(start, goal, map, outline, cfg, out));
+  const double ms = std::chrono::duration<double, std::milli>(
+      std::chrono::steady_clock::now() - t0).count();
+  EXPECT_LT(ms, 150.0);
+  EXPECT_TRUE(pathFree(out, map, outline, cfg.collision_padding));
+}
+
+TEST(FootprintSearch, PaddingEscapeClearsLongNarrowSlotForward) {
+  auto map = freeMap();
+  // Create a short 0.51 m wide pinch along x in [-0.20, +0.20] (body width is 0.48 m:
+  // unpadded body fits cleanly, 0.02 m padding touches both pinch walls until the
+  // rear clears x > +0.20 via a ~0.35 m straight-ahead exit).
+  for (unsigned int y = 0; y < map.getSizeInCellsY(); ++y) {
+    for (unsigned int x = 0; x < map.getSizeInCellsX(); ++x) {
+      double wx, wy;
+      map.mapToWorld(x, y, wx, wy);
+      const bool pinch = wx >= -0.20 && wx <= 0.16 && std::abs(wy) >= 0.255 && std::abs(wy) <= 0.50;
+      const bool rear_wall = wx >= -0.55 && wx <= -0.25 && std::abs(wy) <= 0.45;
+      if (pinch || rear_wall) {
+        map.setCost(x, y, costmap_2d::LETHAL_OBSTACLE);
+      }
+    }
+  }
+  const Pose start{0.05, 0.0, 0.0};
+  const Pose goal{1.20, 0.0, 0.0};
+  ASSERT_TRUE(poseFree(start, map, body(), 0.0));
+  ASSERT_FALSE(poseFree(start, map, body(), 0.02));
+  ASSERT_FALSE(poseFree(Pose{start.x + 0.15, 0.0, 0.0}, map, body(), 0.02));
+  Config cfg;
+  cfg.allow_start_padding_escape = true;
+  cfg.collision_padding = 0.02;
+  cfg.replan_compute_ms = 200.0;
+  std::vector<Pose> out;
+  ASSERT_TRUE(footprintReplan(start, goal, map, body(), cfg, out));
+  EXPECT_TRUE(pathFree(out, map, body(), 0.0));
+  EXPECT_NEAR(out.back().x, goal.x, 0.06);
+  EXPECT_NEAR(out.back().y, goal.y, 0.06);
+}

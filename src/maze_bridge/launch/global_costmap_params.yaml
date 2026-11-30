@@ -11,12 +11,16 @@ global_costmap:
   resolution: 0.025
   rolling_window: false
   always_send_full_costmap: true
+  # Required for obstacle_layer combination_method=0 so unobserved cells stay
+  # NO_INFORMATION and never overwrite static walls outside raytrace_range.
+  track_unknown_space: true
 
-  # 缩短外围软代价带，保留真实车身和整车扫掠检查。
-  # 0.34m从障碍栅格起算（车体半宽0.24m + 10cm软梯度），避免窄通道被高代价填满。
+  # 非对称车体 inscribed_radius 仅 0.1517m（车尾距），远小于半宽 0.245m。
+  # 拉长软代价梯度到 0.85m 并放缓衰减，使 GlobalPlanner 与 footprintReplan
+  # 能清晰分辨“贴墙窄缝”与“宽阔大通道”，同时仍允许在唯一通道时通过窄口。
   inflation_layer:
-    inflation_radius: 0.34
-    cost_scaling_factor: 7.0
+    inflation_radius: 0.85
+    cost_scaling_factor: 2.5
 
   plugins:
     - {name: static_layer, type: "costmap_2d::StaticLayer"}
