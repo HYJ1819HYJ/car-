@@ -74,7 +74,7 @@ xiaoche/
 │
 ├── maps/                             # 历史保存的比赛场地地图与拐角/末端保护缓存
 ├── models/                           # 车体 STL 模型（wheel_hub_car_mm.stl）
-├── docs/                             # 操作手册与调参记录（主用：实车比赛启动命令.md、实车比赛完整操作与自检手册.md）
+├── docs/                             # 文档总览（docs/README.md）：operations/ 实车操作、design/ 设计与标定、tuning/ 仿真调参、archive/ 历史归档
 └── outputs/                          # [Git 忽略] 本地运行目录：Docker 编译产物(competition-noetic)、雷达驱动(competition-lidar-ws)、场次地图与录包(competition-fields)
 ```
 
@@ -146,7 +146,7 @@ docker run --rm --network none --user "$(id -u):$(id -g)" \
 
 ### 5.1 实车比赛主脚本：`tools/competition_terminal.sh`
 
-完整操作步骤与现场报错排障请直接查阅 [实车比赛启动命令.md](docs/实车比赛启动命令.md) 与 [实车比赛完整操作与自检手册.md](docs/实车比赛完整操作与自检手册.md)。
+完整操作步骤与现场报错排障请直接查阅 [实车比赛启动命令](docs/operations/实车比赛启动命令.md) 与 [实车比赛完整操作与自检手册](docs/operations/实车比赛完整操作与自检手册.md)，文档总览见 [docs/README.md](docs/README.md)。
 
 #### 常用子命令总览
 
