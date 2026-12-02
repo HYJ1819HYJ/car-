@@ -3,7 +3,23 @@ set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 image=xiaoche/ros1-noetic:latest
-lidar_ws="${LAKIBEAM_WS:-$HOME/LakiBeam_ws}"
+
+resolve_lidar_ws() {
+  if [[ -n "${LAKIBEAM_WS:-}" ]]; then
+    printf '%s\n' "$LAKIBEAM_WS"
+    return 0
+  fi
+  local candidate
+  for candidate in "$HOME/LakiBeam_ws" "$root/outputs/competition-lidar-ws" "$root/../LakiBeam_ws"; do
+    if [[ -f "$candidate/devel/setup.bash" ]]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+  printf '%s\n' "$HOME/LakiBeam_ws"
+}
+
+lidar_ws="$(resolve_lidar_ws)"
 build_dir="$root/outputs/competition-noetic"
 container=car-competition
 rviz_container=car-competition-rviz
@@ -12,16 +28,43 @@ action="${1:-help}"
 field="${2:-}"
 fields_root="$root/outputs/competition-fields"
 
+require_lidar_ws() {
+  if [[ ! -f "$lidar_ws/devel/setup.bash" ]]; then
+    printf '未找到雷达工作空间（%s/devel/setup.bash）。请设置 LAKIBEAM_WS 或恢复 outputs/competition-lidar-ws。\n' "$lidar_ws" >&2
+    exit 1
+  fi
+}
+
+compiled_workspace_dirty() {
+  [[ -e "$build_dir/src" ]] && return 0
+  if [[ -f "$build_dir/devel/.catkin" ]]; then
+    local catkin_srcs
+    catkin_srcs="$(tr -d '\r\n' < "$build_dir/devel/.catkin")"
+    [[ "$catkin_srcs" != "/workspace/xiaoche/src" ]] && return 0
+  fi
+  if [[ -f "$build_dir/build/CMakeCache.txt" ]] &&
+     ! grep -Fxq 'CMAKE_HOME_DIRECTORY:INTERNAL=/workspace/xiaoche/src' "$build_dir/build/CMakeCache.txt"; then
+    return 0
+  fi
+  return 1
+}
+
+container_running() {
+  local target="${1:-$container}"
+  [[ "$(docker inspect --format '{{.State.Running}}' "$target" 2>/dev/null || true)" == true ]]
+}
+
 if [[ "$action" == help || "$action" == --help ]]; then
   printf '用法：bash tools/competition_terminal.sh prepare\n'
   printf '      bash tools/competition_terminal.sh check\n'
   printf '      bash tools/competition_terminal.sh maps\n'
   printf '      bash tools/competition_terminal.sh map [场次名]\n'
-  printf '      bash tools/competition_terminal.sh ready [场次名] [--map 源地图场次]\n'
+  printf '      bash tools/competition_terminal.sh ready [场次名] [--map 源地图场次] [--speed 0.8|0.9|1.0]\n'
   printf '      bash tools/competition_terminal.sh {rviz|save|status|go|record|stop} [场次名]\n'
   printf '\n提示：check 检查雷达网口/IP、底盘与云台串口、USB 相机、手柄及残留容器；\n'
   printf '      map 不传场次名或场次已存在时，会在交互终端提示输入新的场次名；\n'
   printf '      ready 不传场次名或目标场次缺地图时，会在交互终端弹出已有地图选择菜单；\n'
+  printf '      ready 速度档默认 0.8，可用 --speed 0.8|0.9|1.0 或 COMPETITION_SPEED_PROFILE 切换；\n'
   printf '      rviz/save/status/go/record/stop 省略场次名时会自动匹配当前运行中的场次。\n'
   exit 0
 fi
@@ -96,13 +139,17 @@ if [[ "$action" == check ]]; then
   exit "$check_rc"
 fi
 
-mounts=(
-  --mount "type=bind,src=$root,dst=/workspace/xiaoche,readonly"
-  --mount "type=bind,src=$lidar_ws,dst=/workspace/LakiBeam_ws,readonly"
-)
-
 if [[ "$action" == prepare ]]; then
+  require_lidar_ws
+  mounts=(
+    --mount "type=bind,src=$root,dst=/workspace/xiaoche,readonly"
+    --mount "type=bind,src=$lidar_ws,dst=/workspace/LakiBeam_ws,readonly"
+  )
   mkdir -p "$build_dir"
+  if compiled_workspace_dirty; then
+    printf '检测到 %s 存在重复或非标准源目录配置，正在清理 src/build/devel 后重编...\n' "$build_dir"
+    rm -rf "$build_dir/src" "$build_dir/build" "$build_dir/devel"
+  fi
   docker run --rm --network none --user "$(id -u):$(id -g)" \
     -e ROS_HOME=/workspace/compiled/.ros "${mounts[@]}" \
     --mount "type=bind,src=$build_dir,dst=/workspace/compiled" "$image" bash -c '
@@ -114,8 +161,17 @@ if [[ "$action" == prepare ]]; then
       cd /workspace/compiled
       catkin_make --source /workspace/xiaoche/src --build build -DCMAKE_BUILD_TYPE=Release -j4
     '
+  if compiled_workspace_dirty; then
+    printf '警告：%s 重编后仍检测到异常源目录配置，请检查目录状态。\n' "$build_dir" >&2
+    exit 1
+  fi
   exit 0
 fi
+
+mounts=(
+  --mount "type=bind,src=$root,dst=/workspace/xiaoche,readonly"
+  --mount "type=bind,src=$lidar_ws,dst=/workspace/LakiBeam_ws,readonly"
+)
 
 valid_field_name() {
   [[ -n "${1:-}" && "$1" =~ ^[[:alnum:]_][[:alnum:]_.-]*$ ]]
@@ -290,10 +346,14 @@ prompt_new_map_field() {
 }
 
 detect_running_field() {
-  local live
-  live="$(docker inspect --format '{{ index .Config.Labels "competition.field" }}' "$container" 2>/dev/null || true)"
-  if [[ -z "$live" && "$1" == allow_bag ]]; then
-    live="$(docker inspect --format '{{ index .Config.Labels "competition.field" }}' "$bag_container" 2>/dev/null || true)"
+  local mode="${1:-container_only}" allow_exited="${2:-false}" live=""
+  if container_running "$container" || [[ "$allow_exited" == allow_exited ]]; then
+    live="$(docker inspect --format '{{ index .Config.Labels "competition.field" }}' "$container" 2>/dev/null || true)"
+  fi
+  if [[ -z "$live" && "$mode" == allow_bag ]]; then
+    if container_running "$bag_container" || [[ "$allow_exited" == allow_exited ]]; then
+      live="$(docker inspect --format '{{ index .Config.Labels "competition.field" }}' "$bag_container" 2>/dev/null || true)"
+    fi
   fi
   printf '%s\n' "$live"
 }
@@ -309,6 +369,7 @@ if [[ "$action" == maps ]]; then
 fi
 
 map_source=""
+speed_profile="${COMPETITION_SPEED_PROFILE:-0.8}"
 case "$action" in
   map)
     if [[ $# -eq 1 ]]; then
@@ -336,6 +397,15 @@ case "$action" in
           map_source="$2"
           shift 2
           ;;
+        --speed)
+          [[ $# -ge 2 ]] || { printf '--speed 需要指定速度档位（0.8 / 0.9 / 1.0）。\n' >&2; exit 2; }
+          speed_profile="$2"
+          shift 2
+          ;;
+        --speed=*)
+          speed_profile="${1#*=}"
+          shift
+          ;;
         --select)
           shift
           ;;
@@ -353,6 +423,15 @@ case "$action" in
           ;;
       esac
     done
+    case "$speed_profile" in
+      0.8|0.80|p08) speed_profile="0.8" ;;
+      0.9|0.90|p09) speed_profile="0.9" ;;
+      1|1.0|1.00|p10) speed_profile="1.0" ;;
+      *)
+        printf '不支持的速度档位：%s（当前实机仅启用 0.8 / 0.9 / 1.0，其余速度模式已保留但不调用）。\n' "$speed_profile" >&2
+        exit 2
+        ;;
+    esac
     if [[ -n "$field" ]] && ! valid_field_name "$field"; then
       printf '场次名无效：%s（请使用字母、数字、下划线、点或连字符）。\n' "$field" >&2
       exit 2
@@ -369,7 +448,7 @@ case "$action" in
   rviz|save|status|go|record|stop)
     if [[ $# -eq 1 ]]; then
       if [[ "$action" == stop ]]; then
-        field="$(detect_running_field allow_bag)"
+        field="$(detect_running_field allow_bag allow_exited)"
         if [[ -z "$field" ]]; then
           printf '当前没有运行中的比赛任务。\n'
           exit 0
@@ -377,7 +456,12 @@ case "$action" in
       else
         field="$(detect_running_field container_only)"
         if [[ -z "$field" ]]; then
-          printf '当前没有运行中的比赛任务，请先运行 map 或 ready。\n' >&2
+          if docker inspect "$container" >/dev/null 2>&1; then
+            printf '容器 %s 已退出，请先查看 docker logs %s 或执行 bash tools/competition_terminal.sh stop 清理。\n' \
+              "$container" "$container" >&2
+          else
+            printf '当前没有运行中的比赛任务，请先运行 map 或 ready。\n' >&2
+          fi
           exit 1
         fi
       fi
@@ -421,7 +505,18 @@ ros() {
 }
 
 require_phase() {
-  local phase="$1" live live_field live_phase
+  local phase="$1" live live_field live_phase exit_code
+  if ! container_running "$container"; then
+    if docker inspect "$container" >/dev/null 2>&1; then
+      live="$(docker inspect --format '{{ index .Config.Labels "competition.field" }} {{ index .Config.Labels "competition.phase" }} {{.State.ExitCode}}' "$container" 2>/dev/null || true)"
+      read -r live_field live_phase exit_code <<< "$live"
+      printf '容器 %s 已退出（场次:%s, 阶段:%s, exit=%s），请查看 docker logs %s 或执行 bash tools/competition_terminal.sh stop。\n' \
+        "$container" "${live_field:-unknown}" "${live_phase:-unknown}" "${exit_code:-unknown}" "$container" >&2
+    else
+      printf '场次 %s 的 %s 进程未启动。\n' "$field" "$phase" >&2
+    fi
+    exit 1
+  fi
   live="$(docker inspect --format '{{ index .Config.Labels "competition.field" }} {{ index .Config.Labels "competition.phase" }}' "$container" 2>/dev/null || true)"
   if [[ "$live" != "$field $phase" ]]; then
     read -r live_field live_phase <<< "$live"
@@ -493,11 +588,19 @@ start_navigation_recording() {
 
 case "$action" in
   map|ready)
+    require_lidar_ws
     [[ -f "$build_dir/devel/setup.bash" ]] || {
       printf '请先运行 prepare。\n' >&2; exit 1
     }
-    if docker inspect "$container" >/dev/null 2>&1 || [[ -n "$(ss -Hlt 'sport = :11311')" ]]; then
+    if compiled_workspace_dirty; then
+      printf '检测到 %s 存在重复或非标准源目录配置（会导致 roslaunch 报 multiple files named 错误），请先运行：\n  bash tools/competition_terminal.sh prepare\n' "$build_dir" >&2
+      exit 1
+    fi
+    if container_running "$container" || [[ -n "$(ss -Hlt 'sport = :11311')" ]]; then
       printf '已有 ROS 任务运行，请先停止。\n' >&2; exit 1
+    fi
+    if docker inspect "$container" >/dev/null 2>&1; then
+      docker rm -f "$container" >/dev/null 2>&1 || true
     fi
     if [[ "$action" == map ]]; then
       if [[ -z "$field" ]]; then
@@ -551,6 +654,16 @@ case "$action" in
     [[ -c "$base" ]] || { printf '底盘设备不存在：%s\n' "$base" >&2; exit 1; }
     devices=(--device "$base:/dev/ttyUSB0" --group-add "$(stat -Lc %g "$base")")
     gui=()
+    created_map_dir=false
+    cleanup_failed_map_dir() {
+      if [[ "$created_map_dir" == true && -d "$field_dir" && ! -e "$field_dir/map.yaml" && ! -d "$field_dir/bags" ]]; then
+        rm -rf "$field_dir"
+      fi
+    }
+    trap cleanup_failed_map_dir ERR
+    trap 'cleanup_failed_map_dir; exit 130' INT
+    trap 'cleanup_failed_map_dir; exit 143' TERM
+    trap 'cleanup_failed_map_dir; exit 129' HUP
     if [[ "$action" == map ]]; then
       if [[ -c /dev/input/js0 ]]; then
         devices+=(--device /dev/input/js0:/dev/input/js0:r --group-add "$(stat -Lc %g /dev/input/js0)")
@@ -559,6 +672,7 @@ case "$action" in
       if [[ "$show_rviz" == true ]]; then rviz_display_options; fi
       mkdir -p "$(dirname "$field_dir")"
       mkdir "$field_dir" || { printf '场次已存在，请使用新的场次名。\n' >&2; exit 1; }
+      created_map_dir=true
       phase=mapping
       launch=(roslaunch -p 11311 maze_bridge slam_toolbox_build_map.launch
               port:=/dev/ttyUSB0 show_rviz:="$show_rviz" use_camera:=false)
@@ -576,9 +690,15 @@ case "$action" in
       launch=(roslaunch -p 11311 maze_bridge navigation_visual_handoff.launch
               map_file:=/workspace/field/map.yaml
               initial_pose_x:="$x" initial_pose_y:="$y" initial_pose_a:="$yaw"
-              max_speed:="${COMPETITION_MAX_SPEED:-1.00}" max_turn:="${COMPETITION_MAX_TURN:-1.00}"
+              speed_profile:="$speed_profile"
               auto_start:=false show_rviz:=false base_port:=/dev/ttyUSB0
               gimbal_port:=/dev/ttyUSB1 camera_device:=/dev/video4)
+      if [[ -n "${COMPETITION_MAX_SPEED:-}" ]]; then
+        launch+=(max_speed:="$COMPETITION_MAX_SPEED")
+      fi
+      if [[ -n "${COMPETITION_MAX_TURN:-}" ]]; then
+        launch+=(max_turn:="$COMPETITION_MAX_TURN")
+      fi
       if [[ -n "${COMPETITION_VISUAL_MAX_SPEED:-}" ]]; then
         launch+=(visual_max_speed:="$COMPETITION_VISUAL_MAX_SPEED")
       fi
@@ -589,7 +709,7 @@ case "$action" in
         launch+=(lidar_self_echo_config:=/workspace/field/lidar_self_echo.yaml)
       fi
     fi
-    docker run --detach --rm --init --name "$container" --network host \
+    docker run --detach --init --name "$container" --network host \
       --label "competition.field=$field" --label "competition.phase=$phase" \
       --user "$(id -u):$(id -g)" "${devices[@]}" "${mounts[@]}" "${gui[@]}" \
       --mount "type=bind,src=$build_dir,dst=/workspace/compiled,readonly" \
@@ -601,12 +721,40 @@ case "$action" in
         source /workspace/compiled/devel/setup.bash &&
         exec "$@"
       ' _ "${launch[@]}" >/dev/null
-    if ! ros timeout 12 bash -c 'until rosparam get /rosdistro >/dev/null 2>&1; do sleep 0.25; done'; then
-      printf 'ROS master 未就绪，请查看启动日志。docker logs %s\n' "$container" >&2
+    master_ready=false
+    for ((i = 0; i < 48; ++i)); do
+      if ! container_running "$container"; then
+        break
+      fi
+      if ros timeout 2 rosparam get /rosdistro >/dev/null 2>&1; then
+        master_ready=true
+        break
+      fi
+      sleep 0.25
+    done
+    if [[ "$master_ready" != true ]]; then
+      exit_code="$(docker inspect --format '{{.State.ExitCode}}' "$container" 2>/dev/null || true)"
+      if container_running "$container"; then
+        printf 'ROS master 未在 12 秒内就绪（容器 %s 仍在运行），最近日志：\n' "$container" >&2
+      else
+        printf '容器 %s 在 ROS master 就绪前已退出（exit=%s），启动日志：\n' "$container" "${exit_code:-unknown}" >&2
+      fi
+      docker logs --tail 60 "$container" >&2 || true
+      cleanup_failed_map_dir
       exit 1
     fi
-    printf '%s 已启动（场次：%s）。实时日志：docker logs -f %s\n' "$phase" "$field" "$container"
+    trap - ERR INT TERM HUP
+    created_map_dir=false
     if [[ "$phase" == navigation ]]; then
+      printf '%s 已启动（场次：%s，速度档：%s）。实时日志：docker logs -f %s\n' "$phase" "$field" "$speed_profile" "$container"
+    else
+      printf '%s 已启动（场次：%s）。实时日志：docker logs -f %s\n' "$phase" "$field" "$container"
+    fi
+    if [[ "$phase" == navigation ]]; then
+      newest_map="$(scan_available_maps names | head -n 1 || true)"
+      if [[ -n "$newest_map" && "$newest_map" != "$field" && -z "$map_source" ]]; then
+        printf 'ℹ️ 提示：本次使用的是 %s 的地图，仓库内另有更新的地图 %s（如需切换请先 stop 后运行 ready 省略场次名）。\n' "$field" "$newest_map"
+      fi
       printf '后续执行 status / go / stop 可直接省略场次名（或先 export FIELD=%s）。\n' "$field"
     elif [[ "$phase" == mapping ]]; then
       printf '后续执行 rviz / status / save / stop 可直接省略场次名（或先 export FIELD=%s）。\n' "$field"
@@ -637,12 +785,16 @@ case "$action" in
     require_phase mapping
     ros timeout 32 python3 /workspace/xiaoche/tools/save_competition_course.py save /workspace/field
     docker stop --signal INT --timeout 15 "$container" >/dev/null
+    docker rm -f "$container" >/dev/null 2>&1 || true
     close_mapping_viewer
-    printf '地图和起点已保存到 %s。\n' "$field_dir"
+    printf '地图和起点已保存到 %s（备赛请先 export FIELD=%s，或运行 ready 省略场次名选最新地图）。\n' "$field_dir" "$field"
     ;;
   status)
-    phase="$(docker inspect --format '{{ index .Config.Labels "competition.phase" }}' "$container" 2>/dev/null || true)"
-    if [[ "$phase" == mapping ]]; then
+    require_phase_kind=""
+    if container_running "$container"; then
+      require_phase_kind="$(docker inspect --format '{{ index .Config.Labels "competition.phase" }}' "$container" 2>/dev/null || true)"
+    fi
+    if [[ "$require_phase_kind" == mapping ]]; then
       require_phase mapping
       ros timeout 8 rostopic echo -n 1 /map/info
     else
@@ -726,7 +878,12 @@ case "$action" in
       exit 0
     fi
     if [[ "$live" == "$field" ]]; then
-      docker stop --signal INT --timeout 15 "$container"
+      if container_running "$container"; then
+        docker stop --signal INT --timeout 15 "$container"
+      else
+        printf '已清理已退出容器 %s。\n' "$container"
+      fi
+      docker rm -f "$container" >/dev/null 2>&1 || true
       close_mapping_viewer
     fi
     if [[ "$bag_field" == "$field" ]]; then

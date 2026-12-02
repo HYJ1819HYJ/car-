@@ -1,45 +1,32 @@
 # TEB local planner tuned for the 0.50 m x 0.48 m differential-drive chassis.
-#
-# DWA samples a constant (v,w) circular arc for each trajectory.  At a tight
-# 90/180-degree bend that representation can reject every sample even though a
-# sequence such as "approach, rotate, continue" is collision-free.  TEB
-# optimizes a time-varying trajectory and is therefore the default navigation
-# controller for this vehicle.
+# Default real-car profile = 0.8 (identical to teb_local_planner_params_v2_p08.yaml).
+# Additional real-car test profiles: _p09.yaml (0.9) and _p10.yaml (1.0).
+# Higher-speed sim profile is preserved in teb_local_planner_params_v2_fast135.yaml
+# and is NOT invoked by default.
 
 TebLocalPlannerROS:
   odom_topic: /odom
   map_frame: odom
 
-  # At 0.10 m/s, a fine time grid and long horizon made control exceed the
-  # 0.5 s command timeout. This grid/horizon passed the 2026-10-07 isolated replay.
   teb_autosize: true
-  dt_ref: 0.17
+  dt_ref: 0.18
   dt_hysteresis: 0.04
   global_plan_overwrite_orientation: false
-  # Never seed the optimizer with a backwards motion: TEB used to burn 1.2-4.3 s
-  # on pointless three-point turns at straight-bend corners (1.94, 0.50) and
-  # (3.84, -3.85). max_vel_x_backwards stays available for the optimizer itself.
   allow_init_with_backwards_motion: false
   max_global_plan_lookahead_dist: 2.10
   global_plan_viapoint_sep: 0.45
   via_points_ordered: true
-  # 8 poses at 1.25 m/s looks ~1.6 m ahead; tight corners and 0.62 m gates then
-  # report "trajectory is not feasible" and reset the planner (6x R4, 4x R5).
-  # 4 keeps a 0.7 m lookahead; the swept 24-vertex checks in
-  # ForwardTebLocalPlanner and serial_bridge remain the collision authority.
-  feasibility_check_no_poses: 4
+  feasibility_check_no_poses: 6
   exact_arc_length: true
   publish_feedback: false
 
-  # Differential-drive limits.  Autonomous reversing remains disabled both
-  # here and in serial_bridge's independent safety layer.
-  max_vel_x: 0.50
+  max_vel_x: 0.80
   max_vel_x_backwards: 0.15
   max_vel_y: 0.0
   max_vel_theta: 1.00
-  acc_lim_x: 2.60
+  acc_lim_x: 1.10
   acc_lim_y: 0.0
-  acc_lim_theta: 4.50
+  acc_lim_theta: 2.20
   min_turning_radius: 0.0
   wheelbase: 0.0
   cmd_angle_instead_rotvel: false
@@ -48,19 +35,11 @@ TebLocalPlannerROS:
   xy_goal_tolerance: 0.15
   yaw_goal_tolerance: 0.20
   latch_xy_goal_tolerance: true
-  free_goal_vel: true
+  free_goal_vel: false
 
-  # TEB must use the same real asymmetric outline as both costmaps.  Distances
-  # below are additional clearances outside this polygon, not a replacement
-  # for the 48 cm body width.
   footprint_model:
     type: polygon
     vertices: [[0.3483, 0.24], [0.3483, -0.24], [-0.1517, -0.24], [-0.1517, 0.24]]
-  # Restored P6 floor, the 12/12 zero-collision zero-timeout baseline. The
-  # 3.5 cm probe let R2 drift to 0.84 cm true clearance; 5 cm keeps every
-  # accepted run at >= 3.4 cm while soft inflation reaches 24 cm outside
-  # serial_bridge's 0.12 m emergency-stop band. These are optimization
-  # penalties, not guarantees.
   min_obstacle_dist: 0.05
   inflation_dist: 0.24
   dynamic_obstacle_inflation_dist: 0.24
@@ -76,28 +55,21 @@ TebLocalPlannerROS:
   no_outer_iterations: 3
   optimization_activate: true
   optimization_verbose: false
-  # Must stay below max_vel_x_backwards (TEB uses this margin inside bounds).
   penalty_epsilon: 0.005
   weight_max_vel_x: 2.5
   weight_max_vel_theta: 2.0
   weight_acc_lim_x: 2.0
   weight_acc_lim_theta: 1.8
   weight_kinematics_nh: 1000.0
-  # P6 value (180 also passed): strongly suppresses residual reverse arcs on
-  # forward-drivable bends. feasibility_check_no_poses: 4 and the new global
-  # homotopy hysteresis bound the reset avalanche at slot mouths.
-  weight_kinematics_forward_drive: 160.0
+  weight_kinematics_forward_drive: 60.0
   weight_kinematics_turning_radius: 1.0
-  weight_optimaltime: 7.0
+  weight_optimaltime: 3.5
   weight_shortest_path: 0.0
   weight_obstacle: 50.0
-  weight_inflation: 2.5
-  # Follow the wide-corridor smoothed global reference without oscillating on tight turnarounds.
+  weight_inflation: 3.0
   weight_viapoint: 0.45
   weight_adapt_factor: 2.0
 
-  # Use a single TEB optimizer without building a homotopy graph.
-  # GlobalPlanner still replans around newly observed obstacles.
   enable_homotopy_class_planning: false
   enable_multithreading: true
   max_number_classes: 1
@@ -111,14 +83,8 @@ TebLocalPlannerROS:
   viapoints_all_candidates: true
   visualize_hc_graph: false
 
-  # If optimization becomes temporarily infeasible at a corner, shorten and
-  # rebuild the forward horizon.  This never commands a reverse recovery.
   shrink_horizon_backup: true
   shrink_horizon_min_duration: 5.0
-  # Oscillation recovery commands a fixed ~5 s reverse burst at -0.15 m/s, which
-  # was the residual 1.2-5.5 s of pointless K-turn reversing per scenario (R2
-  # 5.5 s, R4 2.6 s, R6 2.2 s). min_vel_x/max_vel_x_backwards still bound the
-  # optimizer, and forward_teb keeps its own swept 0.40 m controlled-reverse cap.
   oscillation_recovery: false
   oscillation_v_eps: 0.05
   oscillation_omega_eps: 0.10

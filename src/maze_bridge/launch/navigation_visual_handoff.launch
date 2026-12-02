@@ -13,11 +13,17 @@
   <arg name="camera_device" default="/dev/video4"/>
   <arg name="camera_info_url" default=""/>
   <arg name="lidar_self_echo_config" default=""/>
-  <arg name="max_speed" default="1.35"/>
-  <arg name="max_turn" default="1.85"/>
-  <!-- Some launch wrappers still pass the old upper bounds explicitly. -->
-  <arg name="cruise_max_speed" value="$(eval min(1.35, float(arg('max_speed'))))"/>
-  <arg name="cruise_max_turn" value="$(eval min(1.85, float(arg('max_turn'))))"/>
+  <!-- Active real-car speed profiles: 0.8 (default), 0.9, 1.0.
+       Higher-speed sim profile is preserved in teb_local_planner_params_v2_fast135.yaml
+       and is intentionally NOT invoked here. -->
+  <arg name="speed_profile" default="0.8"/>
+  <arg name="speed_profile_tag" value="$(eval 'p09' if str(arg('speed_profile')).strip() in ('0.9', '0.90', 'p09') else ('p10' if str(arg('speed_profile')).strip() in ('1.0', '1.00', '1', 'p10') else 'p08'))"/>
+  <arg name="teb_params_file" default="$(find maze_bridge)/launch/teb_local_planner_params_v2_$(arg speed_profile_tag).yaml"/>
+  <arg name="max_speed" default="$(eval 0.90 if arg('speed_profile_tag') == 'p09' else (1.00 if arg('speed_profile_tag') == 'p10' else 0.80))"/>
+  <arg name="max_turn" default="$(eval 1.10 if arg('speed_profile_tag') == 'p09' else (1.20 if arg('speed_profile_tag') == 'p10' else 1.00))"/>
+  <!-- Upper bounds stay within the active 0.8/0.9/1.0 real-car envelope. -->
+  <arg name="cruise_max_speed" value="$(eval min(1.00, float(arg('max_speed'))))"/>
+  <arg name="cruise_max_turn" value="$(eval min(1.20, float(arg('max_turn'))))"/>
   <!-- Single-source defaults: approach limits follow cruise limits unless overridden. -->
   <arg name="approach_max_speed" default="$(arg cruise_max_speed)"/>
   <arg name="approach_max_turn" default="$(arg cruise_max_turn)"/>
@@ -26,16 +32,16 @@
   <arg name="allow_controlled_reverse" default="true"/>
   <arg name="fallback_hfov_deg" default="75.0"/>
   <arg name="camera_pitch_offset" default="-0.056"/>
-  <arg name="visual_max_speed" default="1.05"/>
-  <arg name="visual_max_turn" default="1.40"/>
+  <arg name="visual_max_speed" default="$(eval 0.65 if arg('speed_profile_tag') == 'p09' else (0.70 if arg('speed_profile_tag') == 'p10' else 0.60))"/>
+  <arg name="visual_max_turn" default="$(eval 0.80 if arg('speed_profile_tag') == 'p09' else (0.90 if arg('speed_profile_tag') == 'p10' else 0.75))"/>
   <arg name="stop_ratio" default="0.16"/>
   <arg name="facing_tolerance_deg" default="5.0"/>
   <arg name="safety_stop_distance" default="0.12"/>
   <arg name="clear_scans" default="3"/>
-  <arg name="max_handoff_distance" default="2.10"/>
-  <arg name="max_handoff_lateral" default="0.65"/>
+  <arg name="max_handoff_distance" default="$(eval 1.85 if arg('speed_profile_tag') == 'p09' else (1.95 if arg('speed_profile_tag') == 'p10' else 1.80))"/>
+  <arg name="max_handoff_lateral" default="$(eval 0.70 if arg('speed_profile_tag') == 'p10' else 0.65)"/>
   <arg name="max_handoff_yaw_rad" default="0.70"/>
-  <arg name="entrance_max_handoff_lateral" default="0.75"/>
+  <arg name="entrance_max_handoff_lateral" default="$(eval 0.80 if arg('speed_profile_tag') == 'p10' else 0.75)"/>
   <arg name="entrance_max_handoff_yaw_rad" default="0.80"/>
   <arg name="entrance_max_oblique_deg" default="35.0"/>
   <arg name="max_parking_yaw_deg" default="45.0"/>
@@ -78,6 +84,7 @@
     <arg name="camera_respawn" value="true"/>
     <arg name="camera_info_url" value="$(arg camera_info_url)"/>
     <arg name="lidar_self_echo_config" value="$(arg lidar_self_echo_config)"/>
+    <arg name="teb_params_file" value="$(arg teb_params_file)"/>
     <arg name="max_v" value="$(arg cruise_max_speed)"/>
     <arg name="max_w" value="$(arg cruise_max_turn)"/>
     <arg name="navigation_allow_reverse" value="$(arg allow_controlled_reverse)"/>

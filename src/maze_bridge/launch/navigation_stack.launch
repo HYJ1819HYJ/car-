@@ -16,6 +16,7 @@
   <arg name="mode" default="navigation"/>   <!-- explore 或 navigation -->
   <arg name="smooth_global_plan" default="true"/>
   <arg name="forward_only_local_planner" default="true"/>
+  <arg name="teb_params_file" default="$(find maze_bridge)/launch/teb_local_planner_params_v2.yaml"/>
   <arg name="navigation_allow_reverse" default="false"/>
   <arg name="allow_controlled_reverse" default="$(arg navigation_allow_reverse)"/>
   <arg name="navigation_cmd_vel_topic" default="/cmd_vel"/>
@@ -438,7 +439,7 @@
       <rosparam file="$(find maze_bridge)/launch/local_costmap_params.yaml" command="load"/>
       <rosparam file="$(find maze_bridge)/launch/global_costmap_params.yaml" command="load"/>
       <rosparam if="$(arg corner_clearance)" file="$(find maze_bridge)/launch/corner_clearance_costmap_params.yaml" command="load"/>
-      <rosparam file="$(find maze_bridge)/launch/teb_local_planner_params_v2.yaml" command="load"/>
+      <rosparam file="$(arg teb_params_file)" command="load"/>
       <param if="$(arg smooth_global_plan)" name="SmoothGlobalPlanner/allow_reverse" value="$(arg controlled_reverse_enabled)"/>
       <param name="ForwardTebLocalPlanner/allow_controlled_reverse" value="$(arg controlled_reverse_enabled)"/>
       <param name="ForwardTebLocalPlanner/max_reverse_speed" value="0.15"/>
