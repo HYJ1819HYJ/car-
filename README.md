@@ -1,38 +1,112 @@
-# 迷宫小车 ROS1 工程
+# 迷宫小车竞速导航系统（ROS1 Noetic 上位机工程）
 
-版本变化见 [changelog](changelog)。
+本仓库保存迷宫小车自主竞速项目的 **ROS Noetic 上位机软件**，涵盖 STM32 底盘与云台串口桥、编码器轮式里程计、LakiBeam 激光雷达自反射过滤、SLAM 建图、AMCL 定位、24 顶点完整车体轮廓防撞、`SmoothGlobalPlanner` + `ForwardTebLocalPlanner` 在线避障规划、蓝色 A4 目标视觉识别、激光-视觉交接调度与赛程自动录包工具。
 
-本仓库保存迷宫小车的 ROS Noetic 上位机代码，包含 STM32 串口桥、轮式里程计、激光雷达自反射过滤、SLAM 建图、AMCL 导航、动态避障、手柄控制、USB 摄像头、蓝色终点识别与云台通信。
+- **当前开发分支**：`asuka-main`（[版本记录](changelog)）
+- **工程边界**：本仓库仅包含车载端 ROS1 上位机源码、配置与运维脚本，**不包含** STM32 下位机固件；LakiBeam 厂商雷达驱动（`lakibeam1`）需单独置于 `LakiBeam_ws`（或 `outputs/competition-lidar-ws`）。
+- **版本控制约定**：编译缓存、现场地图录包及调测产物位于 `outputs/`，不纳入 Git 跟踪。
 
-`asuka-main` 分支保存 Asuka 基于队友原项目进行的调试和改进，包含完整车体轮廓、平滑全局规划、里程计与建图参数调整及外设调试工具。此仓库为 ROS1 上位机工程，不包含 STM32 下位机固件；LakiBeam 厂商驱动仍需单独准备。编译产物、现场日志和临时回滚备份不纳入版本控制；文档中的 `outputs/` 路径指本地调试记录。
+---
 
-2026-10-15 版本增加了静止定位更新、经过整车检查的原地转向、整车全局搜索，以及中间隔板端头/内侧拐角的定点余量。新地图为 `maps/competition_map_20261015_final.yaml`；启动、区域调整及回退说明见 [本版导航说明](docs/导航定位与定点余量_2026-10-15.md)。
+## 1. 项目目的
 
-2026-10-25 保存了 TEB [v1/v2 参数版本](docs/TEB参数版本_2026-10-22.md)：两个导航入口默认加载 v2，v1 仅归档。Stage 仿真支持 3 m/s、1 rad/s 上限，实车入口默认速度保持 0.50 m/s、0.75 rad/s；操作见 [TEB 仿真测速](docs/TEB速度测试_2026-10-22.md)。DWA 实验版本单独保存在 `asuka_dwa` 分支。
+围绕室内迷宫自主竞速赛题，实现从**赛前单次建图 → 赛前热机待命 → 多轮动态换障自主完赛**的全链路本地闭环：
 
-2026-11-16 增加仅供仿真使用的 TEB v3 覆盖参数，用于平衡行进效率与转向指令变化；实车仍加载原 v2。仿真加 `optimize_teb:=false` 可回退到 v2 对照，配置与结果见 [TEB 仿真调参记录](docs/TEB仿真调参_2026-11-16.md)。
+1. **真实轮廓与硬安全约束**：基于实车 STL 提取 24 顶点真实车体轮廓，在底盘串口桥、全局重规划与局部规划各层执行扫掠碰撞检测，保持前向急停 `0.12 m` 与 `0.03 m` 安全膨胀余量。
+2. **无前置点在线探索与动态绕障**：发车前无需人工标定中途折返点，小车在局部盲区及静态地图外新增障碍环境下实时重规划，遇到局部规划卡死时触发几何校验后的可控脱困（禁止无保护倒车）。
+3. **行进间视觉-激光交接与整车入框**：行驶过程中由相机与云台联合雷达在静止墙面上稳定估计蓝色 A4 靶纸三维位置；满足距离、横偏、航向及连续 3 帧激光通道净空校验后交接至末端视觉控制器，控制车身以 ≥ 75% 覆盖率停入 `0.8 × 0.8 m` 终点框并静止读秒完赛。
+4. **标准化实车运维**：通过 Docker 隔离 ROS1 Noetic 环境运行，一键完成编译、硬件自检、地图复用、发车门禁、多档速度切换与每轮独立 `rosbag` 录制。
 
-同日完成比赛场地六种箱位的 v2/v3 对照，12 次导航均符合预期；可达场景总用时下降约 2.0%、转向指令总变差下降约 26.5%，详见 [比赛场地对照报告](docs/TEB比赛场地对照_2026-11-16.md)。
+---
 
-## 目录
+## 2. 比赛规则与流程约束
 
-- `src/stm32_bridge`：底盘串口、里程计、雷达过滤、蓝色目标检测、云台桥接及测试。
-- `src/maze_bridge`：硬件、建图、导航、代价地图和 RViz 的启动与参数文件。
-- `src/maze_planner`：手柄控制、迷宫控制、轨迹记录/复现和蓝色终点导航。
-- `src/maze_smooth_planner`：检查完整车体轮廓与路径扫掠碰撞的平滑全局规划器。
-- `models`、`tools`：STL 车体模型、轮廓生成和调试工具。
-- `maps`：当前比赛地图；换场地后应重新建图。
-- `docs`：硬件连接、功能验证、建图和比赛流程说明。
-- `build_map.sh`：slam_toolbox 建图入口。
+比赛以现场裁判规则为准，当前系统设计与默认门禁参数遵循以下约束：
 
-## 环境
+1. **先建图后摆障（起点固定、终点未知）**
+   - 赛前场地仅包含固定静态结构（未摆放后续换位障碍，终点位置未知）。
+   - 拨起车体物理使能开关 **`PE14`**（灯亮 = 自由推车模式），通过手推或手柄慢速建图；建图完成后**必须推回起点框摆正停稳**再保存地图，系统会自动校验起点周围 `0.25 m` 内均为已建图的自由空间。
+2. **动态障碍摆放与终点规则**
+   - 裁判在**距离终点 ≥ 2 m 外**摆放/更换新增障碍物，且保证留出合法可通行通道（不将路径完全堵死）。
+   - 裁判在终点墙随机张贴竖直放置的**蓝色 A4 标志**（高 `0.297 m`），其前方 `0.8 × 0.8 m` 区域为终点框。
+   - **禁止使用 RViz 手动发送终点（2D Nav Goal）**，比赛运行阶段 **不使用大语言模型（LLM）或外部远程人工遥控**，全部感知、规划与停车决策均由车载主机本地实时完成。
+3. **发车门禁、运行与多轮复跑**
+   - 按下车体 **`PE14`**（灯灭 = 竞速使能），通过终端脚本复位起点定位、清扫动态代价地图并自动开启本轮 `rosbag` 录制，等待绿灯 `[READY]` 后敲击一次 **Enter** 或 **空格**发车。
+   - 运行阶段状态自动流转：`EXPLORE` → `TARGET_APPROACH` → `TERMINAL_PARK` → `COMPLETE`。
+   - 整车停入终点框且静止计时满 **3 秒**后，在终端按 `Ctrl+C` 结束本轮并封口 `.bag` 录包；常驻导航容器保持热机不退出，推回起点重新按下 `PE14` 后即可直接发车下一轮（`attempt-01`、`attempt-02`……）。
 
-- Ubuntu 20.04
-- ROS Noetic
-- catkin
-- 外部雷达驱动工作空间：`LakiBeam_ws`（其厂商源码不在本仓库中）
+---
 
-队友电脑建议直接执行一键安装：
+## 3. 目录结构
+
+```text
+xiaoche/
+├── README.md                         # 本说明文档
+├── LICENSE                           # MIT 开源协议
+├── changelog                         # 历史版本迭代记录
+├── setup_ros_noetic.sh               # Ubuntu 20.04 原生 ROS Noetic 一键安装与编译脚本
+├── setup_ros_noetic.bat              # Windows WSL2 环境辅助安装入口
+├── 队友环境安装说明.md               # 新机器安装与 LakiBeam 驱动准备说明
+├── build_map.sh                      # 原生 ROS1 环境 slam_toolbox 建图脚本
+├── start-competition.sh              # 原生/单次调试版导航视觉交接入口（含 --check）
+├── start-competition-sim.sh          # Stage 2D 仿真启动脚本（独立 master 端口 11329）
+├── start-blue-direct.sh              # 无地图/无 AMCL 独立蓝纸追踪与近场避障测试脚本
+├── capture-blue-target.sh            # 在线相机蓝纸截图采样脚本
+├── 现在就测试.sh                     # 早期分步硬件联调向导脚本
+│
+├── src/                              # Catkin ROS1 核心源码包
+│   ├── stm32_bridge/                 # 底盘/云台串口桥、里程计、24 顶点防撞(safety_geometry.hpp)、雷达过滤与蓝纸 HSV 检测
+│   ├── maze_bridge/                  # 建图/导航 launch、global/local 代价地图参数、TEB 多档速度 YAML、RViz 与硬件接线指南(HARDWARE_SETUP.md)
+│   ├── maze_planner/                 # 探索与目标搜索(blue_goal_navigator)、交接管理(visual_handoff_manager)、末端视觉入库(direct_visual_controller)、手柄控制
+│   ├── maze_smooth_planner/          # 足迹扫掠安全检查与同伦滞回全局规划(SmoothGlobalPlanner) + 窄门限速/脱困局部规划(ForwardTebLocalPlanner)
+│   └── competition_sim/              # Stage 2D 比赛场地仿真世界、6 组固定加障场景与批量测试入口
+│
+├── tools/                            # 比赛控制台与标定/评测工具
+│   ├── competition_terminal.sh       # 实车比赛主控脚本（Docker 隔离：编译/自检/建图/备赛/发车/录包/停机）
+│   ├── trigger_race_go.py            # 赛前门禁校验、起点复位、按 Enter/空格发车与 3s 静止计时器
+│   ├── save_competition_course.py    # 建图保存与起点 0.25m 自由空间校验
+│   ├── record_navigation_session.py  # 分轮 rosbag 自动录制器
+│   ├── check_gimbal_ready.py         # 云台连接与使能状态检查
+│   ├── check_ros_launch_conflicts.py # ROS launch 节点/端口冲突排查
+│   ├── fit_odom_calibration.py / record_odom_calibration.py # 里程计标定采样与拟合
+│   ├── stl_to_footprint.py           # 从 STL 模型提取 24 顶点车体轮廓
+│   └── generate_* / test_*           # 拐角保护、加障场景生成与批量回归测试脚本
+│
+├── maps/                             # 历史保存的比赛场地地图与拐角/末端保护缓存
+├── models/                           # 车体 STL 模型（wheel_hub_car_mm.stl）
+├── docs/                             # 操作手册与调参记录（主用：实车比赛启动命令.md、实车比赛完整操作与自检手册.md）
+└── outputs/                          # [Git 忽略] 本地运行目录：Docker 编译产物(competition-noetic)、雷达驱动(competition-lidar-ws)、场次地图与录包(competition-fields)
+```
+
+---
+
+## 4. 快速部署指令
+
+根据使用场景二选一（**实车上场主推方案 A**）：
+
+### 方案 A：Docker 隔离部署（实车比赛主用）
+
+适用前提：宿主机已安装 Docker 与镜像 `xiaoche/ros1-noetic:latest`，且具备 LakiBeam 厂商雷达驱动工作空间（脚本按顺序自动查找 `$LAKIBEAM_WS` → `~/LakiBeam_ws` → `outputs/competition-lidar-ws` → `../LakiBeam_ws`）。
+
+```bash
+git clone --branch asuka-main https://github.com/HYJ1819HYJ/car-.git xiaoche
+cd xiaoche
+
+# 若雷达驱动放在工程目录下 outputs/competition-lidar-ws，请显式导出：
+export LAKIBEAM_WS="$PWD/outputs/competition-lidar-ws"
+
+# 1. 在无网隔离的 Noetic 容器内执行 Release 编译（产物输出到 outputs/competition-noetic/）
+bash tools/competition_terminal.sh prepare
+
+# 2. 接好硬件后一键自检（雷达网口 192.168.198.x、底盘 8132 / 云台 8134 串口、USB 相机、手柄、残留容器）
+bash tools/competition_terminal.sh check
+```
+
+> 仅在修改 C++/CMake/消息等需编译文件时才需重跑 `prepare`；修改 YAML / `.launch` 等配置会通过只读挂载实时生效。
+
+### 方案 B：原生 Ubuntu 20.04 + ROS Noetic 部署（队友新机/离线开发）
+
+仅支持 **Ubuntu 20.04 (Focal)**（详细说明见 [队友环境安装说明.md](队友环境安装说明.md)）：
 
 ```bash
 sudo apt update && sudo apt install -y git
@@ -42,120 +116,107 @@ chmod +x setup_ros_noetic.sh
 ./setup_ros_noetic.sh
 ```
 
-脚本仅支持 Ubuntu 20.04，会安装 ROS Noetic、导航/建图/相机/手柄依赖，编译工作空间并安装 VS Code 推荐扩展。Windows 用户只能在 WSL2 Ubuntu 20.04 中运行 `setup_ros_noetic.bat`；连接实车仍推荐原生 Ubuntu。
-
-详细说明见 [`队友环境安装说明.md`](队友环境安装说明.md)。手动安装与编译命令如下：
+若需手动分步编译，须先编译雷达驱动并 `source ~/LakiBeam_ws/devel/setup.bash`，再在仓库根目录执行：
 
 ```bash
-cd ~/xiaoche
 source /opt/ros/noetic/setup.bash
-rosdep install --from-paths src --ignore-src -r -y
+rosdep install --from-paths src --ignore-src -r -y --skip-keys="lakibeam1"
 catkin_make -DCMAKE_BUILD_TYPE=Release
 source devel/setup.bash
 ```
 
-如 `rosdep` 提示找不到 `lakibeam1`，先单独编译并 source 雷达厂商工作空间，再编译本工程。
-
-## 建图
-
-确认雷达网卡、底盘串口和手柄均已连接，然后执行：
+### 单元测试运行（Docker 隔离示例）
 
 ```bash
-cd ~/xiaoche
-./build_map.sh port:=/dev/serial/by-path/你的底盘串口
+docker run --rm --network none --user "$(id -u):$(id -g)" \
+  --mount "type=bind,src=$PWD,dst=/workspace/xiaoche,readonly" \
+  --mount "type=bind,src=${LAKIBEAM_WS:-$PWD/outputs/competition-lidar-ws},dst=/workspace/LakiBeam_ws,readonly" \
+  --mount "type=bind,src=$PWD/outputs/competition-noetic,dst=/workspace/compiled" \
+  -e ROS_HOME=/tmp/ros_test xiaoche/ros1-noetic:latest bash -c '
+    source /opt/ros/noetic/setup.bash &&
+    source /workspace/LakiBeam_ws/devel/setup.bash &&
+    source /workspace/compiled/devel/setup.bash &&
+    cd /workspace/compiled && catkin_make run_tests && catkin_test_results
+  '
 ```
 
-完成建图后，在另一个终端保存：
+---
+
+## 5. 启动脚本说明
+
+### 5.1 实车比赛主脚本：`tools/competition_terminal.sh`
+
+完整操作步骤与现场报错排障请直接查阅 [实车比赛启动命令.md](docs/实车比赛启动命令.md) 与 [实车比赛完整操作与自检手册.md](docs/实车比赛完整操作与自检手册.md)。
+
+#### 常用子命令总览
+
+| 命令 | 作用 | 说明 |
+| :--- | :--- | :--- |
+| `prepare` | 编译工程 | 在 Noetic Docker 内编译到 `outputs/competition-noetic` |
+| `check` | 硬件自检 | 尝试拉起 `LakiBeam-RJ45`，校验雷达链路/IP、8132 底盘、8134 云台、相机、手柄与残留容器 |
+| `maps` | 列出地图 | 按保存时间倒序显示 `outputs/competition-fields/` 下可用地图、起点及录包轮数 |
+| `map [场次名]` | 启动建图 | 启动底盘里程计、雷达过滤、`slam_toolbox` 与 RViz；省略场次名将交互提示输入 |
+| `rviz [场次名]` | 补开视图 | 建图阶段误关 RViz 时单独重新拉起 |
+| `save [场次名]` | 保存地图 | 校验起点周围 `0.25 m` 自由空间并保存 `map.yaml`、`map.pgm`、`start_pose.json` |
+| `ready [场次名] [选项]` | 常驻备赛 | 预热感知/定位/导航栈；支持 `--map <源场次>` 与 `--speed 0.8\|0.9\|1.0` |
+| `status [场次名]` | 待命巡检 | 查看状态机、云台就绪、AMCL 位姿与雷达实时帧 |
+| `go [场次名]` | 发车录包 | 自动复位起点、清动态图、启动本轮 `rosbag`，绿灯后按 **Enter/空格** 发车，按 **r** 可重复位 |
+| `record [场次名]` | 独立录包 | 仅在非 `go` 流程下单独开启 `rosbag`（`go` 已内置自动录包，勿同时运行） |
+| `stop [场次名]` | 关闭清理 | 停止常驻容器与录包容器并封口 `.bag`（省略场次名时自动匹配当前运行场次） |
+
+#### 实机三档速度模式（`ready --speed` / `COMPETITION_SPEED_PROFILE`）
+
+由 [navigation_visual_handoff.launch](src/maze_bridge/launch/navigation_visual_handoff.launch) 与 `teb_local_planner_params_v2_*.yaml` 联动生效：
+
+| 档位 | TEB 配置 | 巡航上限 (`v` / `ω`) | 加速度 (`ax` / `aω`) | 末端视觉 (`v` / `ω`) | 视觉交接距离 | 说明 |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **`0.8`（默认）** | `..._p08.yaml` | `0.80 m/s` / `1.00 rad/s` | `1.10` / `2.20` | `0.60 m/s` / `0.75 rad/s` | `1.80 m` | 默认推荐档，实机稳健性最佳 |
+| **`0.9`** | `..._p09.yaml` | `0.90 m/s` / `1.10 rad/s` | `1.30` / `2.50` | `0.65 m/s` / `0.80 rad/s` | `1.85 m` | 中高速实机测试档 |
+| **`1.0`** | `..._p10.yaml` | `1.00 m/s` / `1.20 rad/s` | `1.50` / `2.80` | `0.70 m/s` / `0.90 rad/s` | `1.95 m` | 高速实机测试档 |
+
+> 注：`teb_local_planner_params_v2_fast135.yaml`（`1.35 m/s` / `1.85 rad/s`）仅保留作离线仿真调参归档，实机启动流程默认不调用；如确需环境变量覆盖，亦支持 `COMPETITION_SPEED_PROFILE=0.8|0.9|1.0`。
+
+#### 标准赛程快速命令串
 
 ```bash
-source ~/xiaoche/devel/setup.bash
-rosrun map_server map_saver -f ~/xiaoche/maps/competition_map_v3 map:=/map
+export FIELD=match-01
+
+# 1. 赛前自检
+bash tools/competition_terminal.sh check
+
+# 2. 建图（PE14 弹起推车建图 -> 回起点摆正停稳 -> save）
+bash tools/competition_terminal.sh map "$FIELD"
+bash tools/competition_terminal.sh save
+
+# 3. 常驻备赛（按下 PE14，选定速度档，默认 0.8）
+bash tools/competition_terminal.sh ready "$FIELD" --speed 0.8
+bash tools/competition_terminal.sh status
+
+# 4. 第一/二/三轮发车（等待 [READY] 按 Enter/空格，静止满 3s 后按 Ctrl+C 封口本轮录包）
+bash tools/competition_terminal.sh go
+
+# 5. 全场结束关闭容器
+bash tools/competition_terminal.sh stop
 ```
 
-等待保存完成，再退出建图后启动导航。导航默认在代价地图就绪前生成或复用该地图的拐角及薄墙自由末端保护层，无需另行运行生成工具；地图图像、原点、分辨率或保护参数变化时自动重新生成，原图保持不变。
+---
 
-## 导航
+### 5.2 其他专项启动与调试脚本
 
-```bash
-source /opt/ros/noetic/setup.bash
-source ~/LakiBeam_ws/devel/setup.bash
-source ~/xiaoche/devel/setup.bash
-roslaunch maze_bridge navigation_stack.launch \
-  mode:=navigation \
-  map_file:=$HOME/xiaoche/maps/competition_map_v3.yaml \
-  port:=/dev/serial/by-path/你的底盘串口 \
-  show_rviz:=true
-```
+| 脚本 | 运行环境 | 用途与常用参数 |
+| :--- | :--- | :--- |
+| `./start-blue-direct.sh` | ROS Docker (`rosctl`) | 无地图、无 AMCL/`move_base` 单独测试云台扫寻、蓝纸视觉追踪与近场雷达避障；支持 `--check` 巡检、`--stop` 仅停底盘 |
+| `./start-competition-sim.sh` | `../xiaoche-ros1.sh` | 启动 Stage 2D 仿真（端口 `11329`，默认场景 `01_open`），可传 `scenario:=03_lower_reroute`、`demo:=false`，详见 [competition_sim 说明](src/competition_sim/README.md) |
+| `./build_map.sh` | 原生 Ubuntu ROS1 | 原生环境下启动 `slam_toolbox` 建图，支持 `port:=/dev/serial/by-path/...` |
+| `./start-competition.sh` | ROS Docker (`rosctl`) | 早期单次导航视觉自动起跑调试脚本（支持 `--check`，`COMPETITION_MAP_FILE` / `COMPETITION_START_POSE`），正式分轮比赛请用 `tools/competition_terminal.sh` |
+| `./capture-blue-target.sh` | ROS Docker (`rosctl`) | 在相机运行期间按回车采集蓝纸样本图到 `outputs/blue-target-captures/` |
+| `./现在就测试.sh` | 原生 Ubuntu ROS1 | 早期分步串口/手柄/建图交互引导测试脚本 |
 
-设备路径、雷达 IP、车体尺寸和传感器外参均与实车相关，换电脑、USB 接口或机械结构后，请先修改 launch 参数并重新标定。当前导航安全逻辑默认禁用自主倒车，并按完整车体轮廓进行碰撞预测。
+---
 
-拐角保护默认开启：两侧墙段各至少 25 cm，方向变化至少 45°（排除大于 170° 的近折返），拐角附近额外保留 5 cm。默认根据新地图的主体连通墙体确定场地范围，包含其内部的独立墙段；不会沿用旧地图坐标。需要检测全图时加 `corner_scope:=all`；也可用 `corner_bounds:='[xmin, ymin, xmax, ymax]'` 指定本图范围。回退使用 `corner_clearance:=false`。旧命令若带有该关闭参数，应删除后再使用默认流程。详见 [拐角保护与自动加载](docs/全迷宫拐角余量_2026-10-18.md)。
+## 6. 关键硬件标定与安全默认参数
 
-单片薄墙的自由末端也默认保护：沿用长墙轮廓，识别两侧折返的薄端帽，在真实末端占据格周围生成半径 5 cm 的圆盘。墙段至少 25 cm、端帽横向厚度不超过 12 cm；普通直墙中段、闭合外墙和大箱体不按末端处理。旧版只有拐角的自动缓存会重新生成；显式指定旧 mask 时会拒绝启动并提示重新生成。`wall_endpoint_clearance:=false` 仅关闭末端保护，原有拐角保护保留；`wall_endpoint_radius:=0.05` 设置末端半径。详见 [墙壁末端保护](docs/墙壁末端5cm保护_2026-10-19.md)。
-
-## 箱子换位避障
-
-比赛流程以现场规则为准：场地搭建完成后先建图，可推车或用手柄操控；此时终点位置未知。建图完成后小车返回起点，场地内的两个障碍物改变位置，裁判在终点墙随机放置竖直蓝色 A4 标志及其前方的 0.8 m × 0.8 m 终点区域。正式任务由控制台或脚本启动，小车需要自主避障、找到标志，并将整车停入终点区域；不能用 RViz 设置终点。
-
-比赛运行阶段不使用大语言模型（LLM）或 AI 智能体：导航、避障、目标识别和停车决策由车载电脑上的程序本地完成，不依赖比赛期间的远程人工指导。
-
-当前实车导航使用建图时保存的静态地图，并用 `/scan_obstacles` 实时标记新障碍。建图时已写入静态地图的障碍物不会因为开启实时避障自动消失，因此换位后的旧障碍可能继续影响规划；当前实车入口尚未接入旧障碍地图更新。先前的 [箱子换位避障测试](docs/箱子换位避障测试_2026-10-18.md) 使用建图前移开箱子的方式，不适合作为上述比赛流程的依据。
-
-蓝纸任务已有地图搜索及目标接近逻辑，但尚未验证覆盖比赛场地的未知终点搜索。比赛入口的搜索点超时为 90 秒，普通导航入口默认为 30 秒；均可通过 `search_goal_timeout` 调整。固定起点的地图坐标需要在建图后确定并提供给定位程序，不能假定默认的 `(0, 0, 0)` 一定正确。
-
-比赛入口默认启用 `visual_tracking_parking_enabled`：识别蓝纸后持续结合云台水平角和目标在画面中的偏移更新接近目标的朝向，路径仍由现有导航规划器生成。按现场要求，蓝纸轮廓面积达到整幅图像的 16%，且目标方向与车头夹角不超过 5° 时结束任务停车；可通过 `visual_stop_area_ratio`、`visual_facing_tolerance_deg` 调整。规划候选点初始距估计蓝纸位置 0.48 m；若导航器已到候选点但视觉条件尚未满足，会按 0.05 m 步长尝试规划更近的点，受既有地图可通行检查和急停约束，可能无法继续接近。视觉接近期间尝试把 TEB 的位置/方向到点容差调整为 0.04 m/0.08 rad，完成、禁用或重新搜索时恢复；动态配置服务不可用时会记录警告。前向急停仍为 0.12 m。此视觉方案尚未经过实车验证，占比受视角、云台、光照和遮挡影响，达到阈值不等同于已确认整车进框。
-
-普通导航入口默认关闭视觉停车，可用 `visual_tracking_parking_enabled:=true` 开启。另一种待实车验证的 `wall_parking_enabled:=true` 方案利用蓝纸方向和雷达墙线估计方框与车体轮廓；两者同时开启时视觉停车优先。均不改变前向急停距离。
-
-## 无地图蓝纸追踪测试
-
-通过障碍物后，可以单独启动云台搜索、蓝纸追踪和近场雷达避障，不运行地图、AMCL、`move_base` 或 RViz：
-
-```bash
-cd '/home/asuka/Desktop/college-level competition/xiaoche'
-./start-blue-direct.sh
-```
-
-脚本会打开识别画面；已有直接控制节点运行时，换好位置和角度后再次运行即可开始下一次。检查设备和任务状态而不启动小车：`./start-blue-direct.sh --check`。停止底盘自主追踪：`./start-blue-direct.sh --stop`；摄像头和云台仍可继续运行，关闭画面窗口不会停止小车。
-
-控制器结合云台角和蓝纸像素偏移调整车头。关联到目标墙时，使用雷达和车体足迹确认入框。仅在墙面无法度量时使用 16% 轮廓占比和 5° 朝向阈值。目标丢失后底盘先静止 2.6 秒让云台搜索，再根据里程计进行有限角度的慢速摆动。独立追踪模式保留近场雷达避障和串口桥的碰撞预测。
-
-2026-11-24 的一次实车测试中，开始直接控制时蓝纸已经可见，小车沿目标前进并自主停车，用户确认整车进入黄框。停止时记录到轮廓占比约 16.08%、方向误差约 0.84°、前向雷达距离约 19.3 cm；未知起始角度搜索和障碍绕行尚需分别实车验证。
-
-## 导航到视觉的自动切换
-
-比赛使用 [实车比赛启动命令](docs/实车比赛启动命令.md)。完成建图后将车放回起点，`save` 只保存地图和起点位姿。用 `ready` 常驻预热，每轮运行 `go` 复位定位、清图并预录包。发令后按 **Enter** 或 **空格**，停车静止满 3 秒后按 **Ctrl+C** 封口本轮录包。
-
-`navigation_visual_handoff.launch` 使用全局代价地图探索可达走廊，并在行进间用相机、雷达和静态地图定位蓝纸墙面。定位稳定后，`move_base` 使用真实足迹可放置的入口位姿规划绕障。距离蓝纸墙不超过 1.30 m 且连续三帧雷达确认扫掠走廊净空后，末端控制接管。末端采用 0.80 m 方框和车体足迹确认停车。遇到新障碍时，控制权交回 `move_base`。
-
-`./start-competition.sh` 仍可用于单次调试。通过 `COMPETITION_MAP_FILE` 和 `COMPETITION_START_POSE` 选择地图和起点，使用 `--check` 检查配置。此入口启动后自动执行任务。需要分轮比赛操作时使用上面的比赛终端流程。
-
-如已现场确认雷达近回波来自固定在车上的部件，可在 `outputs/competition-fields/<场次名>/lidar_self_echo.yaml` 写入标定值，`ready` 会加载。角度以车头方向为零、向左为正，距离从雷达中心量起。以下是本车固定线缆的实测值。
-
-```yaml
-fixed_self_echo_bearing_deg: 126.25
-fixed_self_echo_range_m: 0.357
-```
-
-过滤窗口为标定角度的正负 0.5° 和标定距离的正负 0.01 m。命中光束在代价地图中保持未观测，以保留对遮挡区域的判断。
-
-## 测试
-
-```bash
-cd ~/xiaoche
-source devel/setup.bash
-catkin_make run_tests
-catkin_test_results
-```
-
-详细操作见 [`docs`](docs) 和 [`src/maze_bridge/HARDWARE_SETUP.md`](src/maze_bridge/HARDWARE_SETUP.md)。
-
-## 许可
-
-MIT License，见 [`LICENSE`](LICENSE)。
-
-摄像头默认识别蓝色 A4 目标（OpenCV HSV：H=100–130，S/V≥80）。导航和比赛入口可用 `blue_h_min`、`blue_h_max`、`blue_s_min`、`blue_v_min` 调整；独立云台入口使用 `h_min`、`h_max`、`s_min`、`v_min`。实际光照和摄像头下的效果需现场确认。导航测距默认纸张竖直高度为 0.297 m，对应竖放的 A4 纸。
-
-本车云台向右转时报告正角度，导航默认通过 `gimbal_pan_to_ros_sign:=-1.0` 转换为 ROS 右侧负角度。更换云台安装方向时应重新核对；该参数不改变底盘电机转向。
-
-比赛自主入口默认前向雷达停车距离为 0.12 m，可用 `safety_stop_distance:=0.15` 回退至 0.15 m；现有整车碰撞预测仍独立工作。
+- **设备识别与外设接口**：`competition_terminal.sh` 通过 USB revision 自动区分底盘（`ID_REVISION=8132`）与云台（`ID_REVISION=8134`），相机默认挂载 `/dev/v4l/by-id/usb-HRY_USB_Camera_20191109-video-index0`，LakiBeam 雷达网卡默认 `enp0s31f6`（上位机 `192.168.198.1/24`、雷达 `192.168.198.2`）。换车体硬件或接口后，请同步核对 [HARDWARE_SETUP.md](src/maze_bridge/HARDWARE_SETUP.md) 与 [navigation_visual_handoff.launch](src/maze_bridge/launch/navigation_visual_handoff.launch)。
+- **雷达自反射点过滤**：可在 `outputs/competition-fields/<场次名>/lidar_self_echo.yaml` 写入车体固定遮挡点（角度以车头向前为 0°、向左为正，距离自雷达中心起算；本车历史实测固定线缆位置为 `126.25° / 0.357 m`），`ready` 启动时会自动加载并过滤。
+- **蓝色目标检测与云台方向**：比赛入口针对竖置 A4 蓝纸（高 `0.297 m`）配置 HSV 检测与 ROI/尺寸过滤，并通过 `gimbal_pan_to_ros_sign:=-1.0` 将云台向右正角转换为 ROS 右转负角；云台俯仰限位在 `[-25°, 0°]`（默认俯角 `-10°`）以避免被上方场馆蓝色杂物干扰。
+- **核心防撞默认值**：比赛入口前向雷达急停阈值默认为 `0.12 m`（可通过 `safety_stop_distance:=0.15` 放宽），辅以 `0.45 m` 减速带、`0.40 s` 预测时域与 `0.03 m` 24 顶点轮廓膨胀余量；自主规划默认禁止盲目倒车，仅在连续失败/卡死且经过 24 顶点净空检查后允许受限速度（`<= 0.15 m/s`）短距脱困。
