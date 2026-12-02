@@ -4,8 +4,7 @@ local_costmap:
   global_frame: odom
   robot_base_frame: base_footprint
   transform_tolerance: 0.3
-  # 局部避障与约14Hz雷达频率匹配，减少拐角动态障碍响应延迟。
-  update_frequency: 12.0
+  update_frequency: 10.0
   publish_frequency: 6.0
   width: 4.0
   height: 4.0
@@ -14,11 +13,11 @@ local_costmap:
   rolling_window: true
   always_send_full_costmap: true
 
-  # 硬碰撞仍由真实footprint禁止。缩短外围高代价带，避免行人站在拐角时
-  # 把本可“先直行、再转弯”的通道整体封死。
+  # 与TEB 0.24m避障缓冲对齐；真实footprint和碰撞检查保持原值。
+  # inflation_radius是距障碍栅格的距离，不是车体之外的额外间隙。
   inflation_layer:
-    inflation_radius: 0.38
-    cost_scaling_factor: 7.0
+    inflation_radius: 0.22
+    cost_scaling_factor: 5.0
 
   plugins:
     - {name: obstacle_layer, type: "costmap_2d::ObstacleLayer"}

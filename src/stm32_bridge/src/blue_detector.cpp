@@ -17,11 +17,11 @@
  * 订阅: /usb_cam/image_raw
  * 发布: /goal_detected (bool标记 - 检测到终点)
  * 
- * 蓝色A4纸在HSV空间:
- *   H: 100~130 (纯蓝色)
- *   比赛说明：蓝色A4纸，短边离地15cm
+ * 默认 HSV 范围（OpenCV H: 0~179）：H=100~130，S/V>=80。
+ * 可通过私有参数调整，以适应实际摄像头和光照。
  */
 
+// 保留节点名、话题和消息类型，兼容导航与云台。
 class BlueDetector {
 public:
   BlueDetector() : nh_("~") {
@@ -33,6 +33,9 @@ public:
     nh_.param<int>("min_pixel_height", min_pixel_height_, 10);
     nh_.param<double>("min_aspect", min_aspect_, 0.25);
     nh_.param<double>("max_aspect", max_aspect_, 1.70);
+    nh_.param<bool>("reject_vertical_stripes", reject_vertical_stripes_, false);
+    nh_.param<double>("roi_top_ratio", roi_top_ratio_, 0.0);
+    nh_.param<double>("roi_bottom_ratio", roi_bottom_ratio_, 1.0);
     nh_.param<int>("confirm_frames", confirm_frames_, 3);
     nh_.param<int>("clear_frames", clear_frames_, 6);
     nh_.param<int>("h_min", h_min_, 100);
@@ -50,6 +53,8 @@ public:
     nh_.param<int>("black_clear_frames", black_clear_frames_, 6);
 
     confirm_frames_ = std::max(1, confirm_frames_);
+    roi_top_ratio_ = std::max(0.0, std::min(1.0, roi_top_ratio_));
+    roi_bottom_ratio_ = std::max(roi_top_ratio_, std::min(1.0, roi_bottom_ratio_));
     clear_frames_ = std::max(1, clear_frames_);
     min_pixel_width_ = std::max(2, min_pixel_width_);
     min_pixel_height_ = std::max(2, min_pixel_height_);
@@ -59,7 +64,7 @@ public:
     min_aspect_ = std::max(0.05, min_aspect_);
     max_aspect_ = std::max(min_aspect_, max_aspect_);
     h_min_ = std::max(0, std::min(179, h_min_));
-    h_max_ = std::max(h_min_, std::min(179, h_max_));
+    h_max_ = std::max(0, std::min(179, h_max_));
     s_min_ = std::max(0, std::min(255, s_min_));
     v_min_ = std::max(0, std::min(255, v_min_));
     black_v_max_ = std::max(0, std::min(255, black_v_max_));
@@ -78,8 +83,8 @@ public:
     black_line_pub_ = nh_.advertise<stm32_bridge::BlackLineObservation>(
         "/black_line/observation", 10);
 
-    ROS_INFO("Blue-goal detector: ratio>=%.3f contour>=%.3f confirm=%d frames",
-             ratio_threshold_, min_contour_ratio_, confirm_frames_);
+    ROS_INFO("Target detector: H=%d..%d S>=%d V>=%d ratio>=%.3f contour>=%.3f confirm=%d frames",
+             h_min_, h_max_, s_min_, v_min_, ratio_threshold_, min_contour_ratio_, confirm_frames_);
   }
 
 private:
@@ -89,11 +94,19 @@ private:
       cv::Mat hsv;
       cv::cvtColor(cvp->image, hsv, cv::COLOR_BGR2HSV);
 
-      // 蓝色范围 (比赛说明：蓝色A4纸)
+      // 按配置的 HSV 范围分割目标。
       cv::Scalar lo(h_min_, s_min_, v_min_);
       cv::Scalar hi(h_max_, 255, 255);
       cv::Mat mask;
-      cv::inRange(hsv, lo, hi, mask);
+      if (h_min_ <= h_max_) {
+        cv::inRange(hsv, lo, hi, mask);
+      } else {
+        // 色相范围跨越零点时，合并 [h_min,179] 与 [0,h_max]。
+        cv::Mat low_hue_mask;
+        cv::inRange(hsv, lo, cv::Scalar(179, 255, 255), mask);
+        cv::inRange(hsv, cv::Scalar(0, s_min_, v_min_), hi, low_hue_mask);
+        cv::bitwise_or(mask, low_hue_mask, mask);
+      }
 
       // 形态学去噪
       cv::Mat kernel = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(5, 5));
@@ -103,11 +116,24 @@ private:
       const double image_area = static_cast<double>(mask.rows) * mask.cols;
       const double ratio = static_cast<double>(cv::countNonZero(mask)) / image_area;
 
-      // 单看蓝色像素占比容易被蓝色杂物误触发。必须先在所有轮廓中
+      // 单看目标颜色的像素占比容易被杂物误触发。必须先在所有轮廓中
       // 筛出尺寸、宽高比和填充率像 A4 纸的候选，再选最大的合格候选。
-      // 旧逻辑先取最大蓝色轮廓，背景蓝色立柱较大时会遮蔽真正的纸张。
+      // 避免较大的背景色块遮蔽真正的纸张。
       std::vector<std::vector<cv::Point>> contours;
       cv::findContours(mask.clone(), contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
+      cv::Mat linked_labels, linked_stats;
+      if (reject_vertical_stripes_) {
+        // Reflections can split a long blue wall stripe into short A4-like
+        // contours. Reconnect short vertical gaps only for this context check;
+        // keep the original mask and contour area for target measurements.
+        int gap = std::max(9, static_cast<int>(std::round(mask.rows * 0.08)));
+        if (gap % 2 == 0) ++gap;
+        cv::Mat linked_mask, centroids;
+        cv::morphologyEx(mask, linked_mask, cv::MORPH_CLOSE,
+                         cv::getStructuringElement(cv::MORPH_RECT, cv::Size(3, gap)));
+        cv::connectedComponentsWithStats(linked_mask, linked_labels, linked_stats,
+                                         centroids, 8, CV_32S);
+      }
       double largest_area = 0.0;
       cv::Rect largest_rect;
       double selected_fill_ratio = 0.0;
@@ -115,6 +141,11 @@ private:
       for (const auto& contour : contours) {
         const double area = cv::contourArea(contour);
         const cv::Rect rect = cv::boundingRect(contour);
+        const double center_y = rect.y + .5 * rect.height;
+        const bool bottom_fragment = roi_bottom_ratio_ < 1.0 &&
+            rect.height < .15 * mask.rows &&
+            (center_y > roi_bottom_ratio_ * mask.rows || rect.br().y >= mask.rows - 2);
+        if (center_y < roi_top_ratio_ * mask.rows || bottom_fragment) continue;
         const double rect_area = static_cast<double>(rect.area());
         const double fill = rect_area > 0.0 ? area / rect_area : 0.0;
         const double aspect = rect.height > 0
@@ -123,7 +154,29 @@ private:
             rect.height >= min_pixel_height_ &&
             aspect >= min_aspect_ && aspect <= max_aspect_ &&
             fill >= min_fill_ratio_;
-        if (valid_shape && area > largest_area) {
+        if (!valid_shape) continue;
+        if (reject_vertical_stripes_) {
+          int label = 0;
+          for (const auto& point : contour) {
+            label = linked_labels.at<int>(point);
+            if (label > 0) break;
+          }
+          if (label > 0) {
+            const int linked_width = linked_stats.at<int>(label, cv::CC_STAT_WIDTH);
+            const int linked_height = linked_stats.at<int>(label, cv::CC_STAT_HEIGHT);
+            const double linked_aspect = linked_height > 0
+                ? static_cast<double>(linked_width) / linked_height : 0.0;
+            const bool long_stripe = linked_height > 2 * rect.height &&
+                                     linked_aspect < 0.30;
+            // A narrow stripe cut off by the top or bottom of the image has
+            // no visible endpoint, so wait until a complete target is in view.
+            const bool touches_vertical_edge = rect.y == 0 ||
+                                                rect.y + rect.height == mask.rows;
+            const bool clipped_stripe = touches_vertical_edge && linked_aspect < 0.45;
+            if (long_stripe || clipped_stripe) continue;
+          }
+        }
+        if (area > largest_area) {
           largest_area = area;
           largest_rect = rect;
           selected_fill_ratio = fill;
@@ -249,18 +302,18 @@ private:
                    cv::Point(last_black_line_[2], last_black_line_[3]),
                    cv::Scalar(0, 255, 255), 3);
         }
-        cv::imshow("Blue Mask", mask);
+        cv::imshow("Target Mask", mask);
         cv::imshow("Black Line Mask", black_mask);
-        cv::imshow("Blue Detector", cvp->image);
+        cv::imshow("Target Detector", cvp->image);
         cv::waitKey(1);
       }
 
       if (observation.detected) {
         ROS_WARN_THROTTLE(1.0,
-                          "Blue goal confirmed: ratio=%.3f contour=%.3f fill=%.2f",
+                          "Target confirmed: ratio=%.3f contour=%.3f fill=%.2f",
                           ratio, contour_ratio, fill_ratio);
       } else if (candidate) {
-        ROS_INFO_THROTTLE(1.0, "Blue candidate: %d/%d ratio=%.3f",
+        ROS_INFO_THROTTLE(1.0, "Target candidate: %d/%d ratio=%.3f",
                           candidate_frames_, confirm_frames_, ratio);
       }
     } catch (const std::exception& e) {
@@ -284,6 +337,9 @@ private:
   int min_pixel_height_{10};
   double min_aspect_{0.25};
   double max_aspect_{1.70};
+  bool reject_vertical_stripes_{false};
+  double roi_top_ratio_{0.0};
+  double roi_bottom_ratio_{1.0};
   int confirm_frames_{3};
   int clear_frames_{6};
   int h_min_{100};

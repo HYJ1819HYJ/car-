@@ -1,0 +1,4 @@
+# Deprecated overlay kept only as an empty compatibility stub for external
+# launch files. All TEB parameters live in teb_local_planner_params_v2.yaml
+# (single source of truth).
+{}

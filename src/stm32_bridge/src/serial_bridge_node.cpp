@@ -20,6 +20,8 @@
 #include <sstream>
 #include "stm32_bridge/protocol.hpp"
 #include "stm32_bridge/safety_geometry.hpp"
+#include "stm32_bridge/footprint_parameters.hpp"
+#include "stm32_bridge/joystick_guard.hpp"
 
 using stm32_bridge::ControlCmd;
 using stm32_bridge::ControlProtocol;
@@ -30,6 +32,11 @@ using stm32_bridge::SafetyPoint;
 using stm32_bridge::packControl;
 using stm32_bridge::trajectoryIntersects;
 using stm32_bridge::unpackFeedback;
+
+namespace {
+constexpr double kMaxSerialLinearSpeed = 1.8;
+constexpr double kMaxSerialAngularSpeed = 9.0;
+}
 
 /**
  * 串口桥接节点（手柄控制 + 接收 /cmd_vel 自动导航）
@@ -55,6 +62,10 @@ public:
     nh_.param<std::string>("joy_dev", joy_dev_, "/dev/input/js0");
     nh_.param<double>("max_v", max_v_, 0.5);
     nh_.param<double>("max_w", max_w_, 1.0);
+    nh_.param<double>("cmd_max_v", cmd_max_v_, kMaxSerialLinearSpeed);
+    nh_.param<double>("cmd_max_w", cmd_max_w_, kMaxSerialAngularSpeed);
+    cmd_max_v_ = std::min(kMaxSerialLinearSpeed, std::max(0.0, cmd_max_v_));
+    cmd_max_w_ = std::min(kMaxSerialAngularSpeed, std::max(0.0, cmd_max_w_));
     nh_.param<double>("deadzone", deadzone_, 0.1);
     nh_.param<int>("angular_command_sign", angular_command_sign_, -1);
     nh_.param<int>("joy_angular_axis_sign", joy_angular_axis_sign_, -1);
@@ -67,6 +78,7 @@ public:
     nh_.param<double>("safety_prediction_step", safety_prediction_step_, 0.03);
     nh_.param<double>("safety_collision_padding", safety_collision_padding_, 0.03);
     nh_.param<bool>("navigation_allow_reverse", navigation_allow_reverse_, false);
+    nh_.param<double>("navigation_reverse_max_speed", navigation_reverse_max_speed_, 0.15);
     nh_.param<double>("joystick_reverse_max_speed", joystick_reverse_max_speed_, 0.15);
     nh_.param<double>("vehicle_front_x", vehicle_front_x_, 0.3483);
     nh_.param<double>("vehicle_rear_x", vehicle_rear_x_, -0.1517);
@@ -87,7 +99,29 @@ public:
     safety_prediction_time_ = std::max(0.10, safety_prediction_time_);
     safety_prediction_step_ = std::max(0.01, safety_prediction_step_);
     safety_collision_padding_ = std::max(0.0, safety_collision_padding_);
+    navigation_reverse_max_speed_ = std::max(0.0, std::min(.15, navigation_reverse_max_speed_));
+    navigation_allow_reverse_ = navigation_allow_reverse_ && safety_enable_ &&
+                                navigation_reverse_max_speed_ > 0.0;
     joystick_reverse_max_speed_ = std::max(0.0, joystick_reverse_max_speed_);
+
+    SafetyFootprint body;
+    body.front=vehicle_front_x_;
+    body.rear=vehicle_rear_x_;
+    body.half_width=vehicle_half_width_;
+    if (!stm32_bridge::readFootprintParam(nh_,&body)) {
+      ros::shutdown();
+      return;
+    }
+    if (!body.vertices.empty()) {
+      vehicle_front_x_=body.front;
+      vehicle_rear_x_=body.rear;
+      vehicle_half_width_=body.half_width;
+      safety_half_width_=body.half_width+safety_collision_padding_;
+    }
+    self_filter_footprint_=body;
+    self_filter_footprint_.padding=vehicle_footprint_padding_;
+    collision_footprint_=body;
+    collision_footprint_.padding=safety_collision_padding_;
 
     fb_pub_  = nh_.advertise<std_msgs::String>("/stm32_feedback_text", 20);
     enc_pub_ = nh_.advertise<std_msgs::Int16MultiArray>("/wheel_encoder", 20);
@@ -114,6 +148,9 @@ public:
     loop_timer_ = nh_.createTimer(ros::Duration(0.01), &SerialBridgeNode::mainLoop, this);
 
     ROS_INFO("=== SerialBridgeNode ===");
+    ROS_INFO("  Collision outline: %s, vertices=%zu",
+             body.vertices.empty()?"legacy rectangle":"convex polygon",
+             body.vertices.size());
     ROS_INFO("  Serial: %s @ %d", port_.c_str(), baud_);
     ROS_INFO("  Joystick: %s", joy_dev_.c_str());
     ROS_INFO("  Hold LB for joystick; release LB for /cmd_vel navigation");
@@ -167,9 +204,17 @@ private:
   }
 
   void cmdCb(const geometry_msgs::Twist::ConstPtr& msg) {
-    cmd_v_ = msg->linear.x;
-    cmd_w_ = msg->angular.z;
     last_cmd_time_ = ros::Time::now();
+    const double v = msg->linear.x;
+    const double w = msg->angular.z;
+    if (!std::isfinite(v) || !std::isfinite(w)) {
+      cmd_v_ = 0.0;
+      cmd_w_ = 0.0;
+      ROS_WARN_THROTTLE(1.0, "Non-finite /cmd_vel rejected");
+      return;
+    }
+    cmd_v_ = v;
+    cmd_w_ = w;
   }
 
   void goalCb(const std_msgs::Bool::ConstPtr& msg) {
@@ -211,10 +256,9 @@ private:
       // Lidar can see brackets/chassis inside the robot's own footprint.
       // Costmap footprint clearing removes those returns; the independent
       // rotation guard must do the same or it permanently blocks all turns.
-      const bool inside_robot =
-          x_base >= vehicle_rear_x_ - vehicle_footprint_padding_ &&
-          x_base <= vehicle_front_x_ + vehicle_footprint_padding_ &&
-          std::fabs(y_base) <= vehicle_half_width_ + vehicle_footprint_padding_;
+      const bool inside_robot = stm32_bridge::pointInsideFootprint(
+          SafetyPoint{x_base,y_base},SafetyPoint{0.0,0.0},0.0,
+          self_filter_footprint_);
       if (!inside_robot) {
         obstacles.push_back(SafetyPoint{x_base, y_base});
         obstacle_radius = std::min(obstacle_radius, std::hypot(x_base, y_base));
@@ -222,13 +266,12 @@ private:
         // edge, across the complete vehicle width.  Side obstacles do not
         // falsely block straight motion; curved motion is checked separately
         // by sweeping the complete footprint.
-        if (x_base >= vehicle_front_x_ &&
-            std::fabs(y_base) <= safety_half_width_) {
-          clearance = std::min(clearance, x_base - vehicle_front_x_);
-        }
-        if (x_base <= vehicle_rear_x_ &&
-            std::fabs(y_base) <= safety_half_width_) {
-          rear_clearance = std::min(rear_clearance, vehicle_rear_x_ - x_base);
+        if (std::fabs(y_base) <= safety_half_width_) {
+          double body_rear,body_front;
+          stm32_bridge::longitudinalBodyLimits(collision_footprint_,y_base,
+                                               &body_rear,&body_front);
+          if (x_base >= body_front) clearance=std::min(clearance,x_base-body_front);
+          if (x_base <= body_rear) rear_clearance=std::min(rear_clearance,body_rear-x_base);
         }
       }
     }
@@ -249,34 +292,18 @@ private:
   }
 
   bool trajectoryBlocked(const double v, const double w) const {
-    SafetyFootprint footprint;
-    footprint.front = vehicle_front_x_;
-    footprint.rear = vehicle_rear_x_;
-    footprint.half_width = vehicle_half_width_;
-    footprint.padding = safety_collision_padding_;
-    return trajectoryIntersects(obstacle_points_, footprint, v, w,
+    return trajectoryIntersects(obstacle_points_, collision_footprint_, v, w,
                                 safety_prediction_time_, safety_prediction_step_);
   }
 
   void mainLoop(const ros::TimerEvent&) {
     // ========== 1. 读取手柄 ==========
-    if (joy_fd_ >= 0) {
-      struct js_event e;
-      while (::read(joy_fd_, &e, sizeof(e)) == sizeof(e)) {
-        // JS_EVENT_INIT 是正常的初始状态，不可直接丢弃。若节点启动时
-        // 用户正按着 LB，丢弃 INIT 会让手柄一直被误判为未按下，直到
-        // 再次松开并重按。
-        const uint8_t event_type = e.type & ~JS_EVENT_INIT;
-        switch (event_type) {
-          case JS_EVENT_BUTTON:
-            if (e.number < 11) joy_buttons_[e.number] = e.value;
-            break;
-          case JS_EVENT_AXIS:
-            if (e.number < 8) joy_axes_[e.number] = static_cast<double>(e.value) / 32767.0;
-            break;
-        }
-      }
-      if (errno != EAGAIN) errno = 0;
+    if (joy_fd_ >= 0 && !stm32_bridge::readJoystickSafely(joy_fd_, joy_axes_, joy_buttons_)) {
+      ROS_ERROR("Joystick disconnected or read failed; command cleared");
+      ::close(joy_fd_);
+      joy_fd_ = -1;
+      cmd_v_ = cmd_w_ = 0.0;
+      last_cmd_time_ = ros::Time(0);
     }
 
     // ========== 2. 计算速度 ==========
@@ -316,14 +343,24 @@ private:
     bool safety_stopped = false;
     bool collision_predicted = false;
 
-    // DWA/recovery code must never back the vehicle into an unobserved corner.
-    // Manual reverse remains available at a reduced speed and is protected by
-    // the same rear clearance and full-footprint trajectory check below.
-    if (control_source == "cmd_vel" && v < -1e-3 && !navigation_allow_reverse_) {
+    const bool autonomous = control_source == "cmd_vel";
+    if (autonomous && v < 0.0 && !navigation_allow_reverse_) {
       v = 0.0;
+      // Reject the complete planned twist. Keeping its angular component
+      // turns a rejected reverse arc into an unintended spin in place.
+      w = 0.0;
       safety_stopped = true;
       control_source += "+navigation_reverse_blocked";
-      ROS_WARN_THROTTLE(0.5, "Autonomous reverse command rejected");
+      ROS_WARN_THROTTLE(0.5, "Autonomous reverse command rejected: full twist stopped");
+    } else if (autonomous) {
+      if (stm32_bridge::limitReverseSpeed(navigation_reverse_max_speed_, v, w))
+        control_source += "+nav_reverse_limited";
+      // Limit the complete twist before the lidar checks so the arc keeps its curvature.
+      const double linear_scale = std::abs(v) > cmd_max_v_ ? cmd_max_v_ / std::abs(v) : 1.0;
+      const double angular_scale = std::abs(w) > cmd_max_w_ ? cmd_max_w_ / std::abs(w) : 1.0;
+      const double scale = std::min(linear_scale, angular_scale);
+      v *= scale;
+      w *= scale;
     } else if (control_source == "joystick" && v < -joystick_reverse_max_speed_) {
       v = -joystick_reverse_max_speed_;
       control_source += "+reverse_speed_limited";
@@ -340,8 +377,14 @@ private:
         ROS_WARN_THROTTLE(1.0, "Lidar timeout: safety stop");
       } else if (scan_fresh) {
         bool directional_stop = false;
-        if (v > 1e-3 && front_clearance_ <= safety_stop_distance_) {
+        if (autonomous &&
+            stm32_bridge::keepFrontLimitedRotation(
+                front_clearance_, safety_stop_distance_, safety_slow_distance_,
+                v, w)) {
+          control_source += "+front_rotation_only";
+        } else if (v > 1e-3 && front_clearance_ <= safety_stop_distance_) {
           v = 0.0;
+          if (autonomous) w = 0.0;
           directional_stop = true;
           safety_stopped = true;
           control_source += "+front_emergency_stop";
@@ -350,6 +393,7 @@ private:
         } else if (v < -1e-3 &&
                    rear_clearance_ <= safety_rear_stop_distance_) {
           v = 0.0;
+          if (autonomous) w = 0.0;
           directional_stop = true;
           safety_stopped = true;
           control_source += "+rear_emergency_stop";
@@ -360,12 +404,16 @@ private:
               (front_clearance_ - safety_stop_distance_) /
               (safety_slow_distance_ - safety_stop_distance_)));
           v *= scale;
+          // Autonomous arcs must keep their curvature when slowed; reducing
+          // v alone makes the car turn harder than its collision-checked plan.
+          if (autonomous) w *= scale;
           control_source += "+front_slow";
         } else if (v < -1e-3 && rear_clearance_ < safety_slow_distance_) {
           const double scale = std::max(0.0, std::min(1.0,
               (rear_clearance_ - safety_rear_stop_distance_) /
               (safety_slow_distance_ - safety_rear_stop_distance_)));
           v *= scale;
+          if (autonomous) w *= scale;
           control_source += "+rear_slow";
         }
 
@@ -375,16 +423,17 @@ private:
             trajectoryBlocked(v, w)) {
           collision_predicted = true;
           safety_stopped = true;
-          // If translation is unsafe but rotating at the current position is
-          // geometrically clear, keep the turn. This is what lets the vehicle
-          // negotiate a corner without driving into its wall.
-          const bool turn_only_safe = std::fabs(w) > 1e-3 &&
+          // A joystick operator may explicitly keep a safe turn when blocked.
+          // Autonomous motion must stop the entire rejected arc: replacing it
+          // with a spin executes a different trajectory from the TEB plan.
+          const bool turn_only_safe =
+                                      control_source.compare(0, 8, "joystick") == 0 &&
+                                      std::fabs(w) > 1e-3 &&
                                       !trajectoryBlocked(0.0, w);
-          v = 0.0;
+          stm32_bridge::stopBlockedTrajectory(turn_only_safe, v, w);
           if (turn_only_safe) {
             control_source += "+trajectory_stop_turn_allowed";
           } else {
-            w = 0.0;
             control_source += "+trajectory_collision_stop";
           }
           ROS_WARN_THROTTLE(0.5,
@@ -426,10 +475,11 @@ private:
     // ========== 4. 发送串口 ==========
     if (ser_.isOpen()) {
       ControlCmd cmd;
-      cmd.v_mm_s = static_cast<int16_t>(std::max(-1.8, std::min(1.8, v)) * 1000.0);
+      cmd.v_mm_s = static_cast<int16_t>(
+          std::max(-kMaxSerialLinearSpeed, std::min(kMaxSerialLinearSpeed, v)) * 1000.0);
       const double hardware_w = w * static_cast<double>(angular_command_sign_);
       cmd.w_mrad_s = static_cast<int16_t>(
-          std::max(-9.0, std::min(9.0, hardware_w)) * 1000.0);
+          std::max(-kMaxSerialAngularSpeed, std::min(kMaxSerialAngularSpeed, hardware_w)) * 1000.0);
       const auto frame = packControl(cmd, ControlProtocol{});
       ser_.write(frame);
     }
@@ -494,6 +544,8 @@ private:
   std::string joy_dev_;
   double max_v_{0.5};
   double max_w_{1.0};
+  double cmd_max_v_;
+  double cmd_max_w_;
   double deadzone_{0.1};
   int angular_command_sign_{-1};
   int joy_angular_axis_sign_{-1};
@@ -507,6 +559,7 @@ private:
   double safety_prediction_step_{0.03};
   double safety_collision_padding_{0.03};
   bool navigation_allow_reverse_{false};
+  double navigation_reverse_max_speed_{0.15};
   double joystick_reverse_max_speed_{0.15};
   double vehicle_front_x_{0.3483};
   double vehicle_rear_x_{-0.1517};
@@ -520,6 +573,8 @@ private:
   double rear_clearance_{std::numeric_limits<double>::infinity()};
   double nearest_obstacle_radius_{std::numeric_limits<double>::infinity()};
   std::vector<SafetyPoint> obstacle_points_;
+  SafetyFootprint self_filter_footprint_;
+  SafetyFootprint collision_footprint_;
   bool have_scan_{false};
   ros::Time last_scan_time_;
 

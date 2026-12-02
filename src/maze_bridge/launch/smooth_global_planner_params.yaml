@@ -1,0 +1,21 @@
+SmoothGlobalPlanner:
+  source_planner_ns: GlobalPlanner
+  sample_spacing: 0.025
+  # Wider corner rounding: the 45 deg grid dog-leg at (1.86, 0.56) and the 90 deg
+  # goal turn-off used to cost a full stop plus reverse. Every rounded curve is
+  # still validated by the mandatory 24-vertex footprint sweep.
+  shortcut_deviation: 0.17
+  shortcut_length: 1.10
+  preferred_radius: 0.75
+  smoothing_clearance: 0.05
+  collision_padding: 0.02
+  # Limits search/rounding work; mandatory final sweep checking still runs.
+  max_compute_ms: 35.0
+  max_lateral_adjustment: 0.22
+  goal_tangent_length: 0.20
+  # If local curve repair fails, search a different whole-footprint route.
+  replan_compute_ms: 200.0
+  allow_reverse: true
+  max_reverse_distance: 0.40
+  reverse_cost_multiplier: 4.0
+  allow_start_padding_escape: true

@@ -1,40 +1,67 @@
 <?xml version="1.0"?>
 <launch>
+  <!-- STL-derived convex outline; use_stl_footprint:=false restores the legacy rectangle. -->
+  <arg name="use_stl_footprint" default="true"/>
+  <arg name="footprint_file" default="$(find maze_bridge)/config/footprint_stl.yaml"/>
   <!-- ============================================
        完整 ROS 导航栈启动文件
        需要先安装: sudo apt-get install ros-noetic-gmapping
        ros-noetic-amcl ros-noetic-map-server
        ros-noetic-move-base ros-noetic-dwa-local-planner
-       ros-noetic-teb-local-planner
+       ros-noetic-teb-local-planner ros-noetic-global-planner
        ros-noetic-robot-pose-ekf
        ============================================ -->
 
   <!-- 参数 -->
   <arg name="mode" default="navigation"/>   <!-- explore 或 navigation -->
+  <arg name="smooth_global_plan" default="true"/>
+  <arg name="forward_only_local_planner" default="true"/>
+  <arg name="teb_params_file" default="$(find maze_bridge)/launch/teb_local_planner_params_v2.yaml"/>
+  <arg name="navigation_allow_reverse" default="false"/>
+  <arg name="allow_controlled_reverse" default="$(arg navigation_allow_reverse)"/>
+  <arg name="navigation_cmd_vel_topic" default="/cmd_vel"/>
   <!-- 旧地图生成于雷达时间戳修复之前，必须重建 v2 地图。 -->
   <arg name="map_file" default="$(find maze_bridge)/../../maps/competition_map_v3.yaml"/>
+  <!-- Prepare a source-matched mask automatically before costmaps can use it. -->
+  <arg name="corner_clearance" default="true"/>
+  <!-- Empty means reuse a reviewed sidecar/cache or generate a new mask. -->
+  <arg name="corner_clearance_map" default=""/>
+  <arg name="corner_extra_clearance" default="0.025"/>
+  <arg name="wall_endpoint_clearance" default="true"/>
+  <arg name="wall_endpoint_radius" default="0.025"/>
+  <arg name="corner_minimum_wall_length" default="0.25"/>
+  <arg name="corner_minimum_turn_degrees" default="45"/>
+  <arg name="corner_scope" default="main_walls"/>
+  <arg name="corner_bounds" default="[]"/>
   <arg name="show_rviz" default="true"/>
   <arg name="port" default="/dev/ttyUSB0"/>
   <arg name="baud" default="115200"/>
   <arg name="camera_device" default="/dev/video4"/>
+  <arg name="camera_respawn" default="false"/>
   <arg name="camera_frame_id" default="usb_cam"/>
   <arg name="camera_info_url" default=""/>
+  <arg name="lidar_self_echo_config" default=""/>
   <!-- 当 ROS +angular.z 实车却右转时使用 -1；架空车轮验证后再落地。 -->
   <arg name="angular_command_sign" default="-1"/>
   <arg name="safety_enable" default="true"/>
-  <arg name="safety_stop_distance" default="0.15"/>
-  <arg name="safety_slow_distance" default="0.60"/>
+  <arg name="controlled_reverse_enabled" value="$(eval arg('mode') == 'navigation' and arg('navigation_allow_reverse') and arg('allow_controlled_reverse') and arg('forward_only_local_planner') and arg('safety_enable'))"/>
+  <!-- 前进在车头外8cm停车，30cm内保比例减速；整车扫掠另行检查。 -->
+  <arg name="safety_stop_distance" default="0.08"/>
+  <arg name="safety_slow_distance" default="0.30"/>
   <arg name="safety_rear_stop_distance" default="0.15"/>
   <arg name="safety_prediction_time" default="0.60"/>
-  <arg name="safety_collision_padding" default="0.03"/>
+  <arg name="safety_collision_padding" default="0.02"/>
   <arg name="vehicle_front_x" default="0.3483"/>
   <arg name="vehicle_rear_x" default="-0.1517"/>
   <arg name="vehicle_half_width" default="0.24"/>
   <arg name="max_v" default="0.50"/>
-  <arg name="wheel_diameter" default="0.20894"/>
+  <arg name="max_w" default="0.75"/>
+  <arg name="max_nav_v" default="$(arg max_v)"/>
+  <arg name="max_nav_w" default="$(arg max_w)"/>
+  <arg name="wheel_diameter" default="0.166224818"/>
   <!-- 物理轮中心距为0.425m；差速/滑移转向的里程计必须使用旋转实测得到的
-       有效轮距。驱动系统未更换，重新标定前保留原有效值0.51375m。 -->
-  <arg name="wheel_base" default="0.51375"/>
+       有效轮距。2026-10-05 地面标定采用有效值0.408879504m。 -->
+  <arg name="wheel_base" default="0.408879504"/>
   <arg name="ticks_per_rev" default="4096"/>
   <arg name="laser_x" default="0.315"/>
   <arg name="laser_y" default="0.0"/>
@@ -55,9 +82,16 @@
   <arg name="gimbal_baud" default="115200"/>
   <arg name="gimbal_required" default="false"/>
   <arg name="gimbal_auto_enable" default="false"/>
-  <arg name="gimbal_pan_to_ros_sign" default="1.0"/>
+  <arg name="gimbal_require_status_checksum" default="false"/>
+  <!-- 本车实测镜头向右时舵机报告正角度；ROS 右转角应为负。 -->
+  <arg name="gimbal_pan_to_ros_sign" default="-1.0"/>
   <arg name="gimbal_invert_target_x" default="true"/>
   <arg name="gimbal_tilt_to_ros_sign" default="-1.0"/>
+  <!-- 舵机俯仰约定：0° 水平，负值为俯头，正值为仰头。默认限制在 [-25°, 0°]，初始俯头 -10°。 -->
+  <arg name="gimbal_tilt_min_deg" default="-25.0"/>
+  <arg name="gimbal_tilt_max_deg" default="0.0"/>
+  <arg name="gimbal_default_tilt_deg" default="-10.0"/>
+  <arg name="gimbal_min_target_down_deg" default="-4.0"/>
 
   <!-- 普通导航默认不启用自主找蓝纸，避免一启动 launch 就自行运动。
        enable_blue_autonomy=true 只启动状态机；auto_start=false 时仍需向
@@ -75,6 +109,11 @@
   <arg name="initial_pose_a" default="0.0"/>
   <arg name="paper_height" default="0.297"/>
   <arg name="fallback_hfov_deg" default="70.0"/>
+  <arg name="gimbal_yaw_feedforward_sec" default="0.12"/>
+  <arg name="gimbal_max_yaw_feedforward_px" default="120.0"/>
+  <arg name="gimbal_avoid_status_tx_window" default="false"/>
+  <arg name="gimbal_status_period_est_sec" default="0.100"/>
+  <arg name="gimbal_turn_search_bias_enabled" default="true"/>
   <!-- 远距离蓝色 A4 检测：同时要求连续色块尺寸、A4近似长宽比和填充率。 -->
   <arg name="blue_ratio_threshold" default="0.0003"/>
   <arg name="blue_contour_ratio" default="0.00025"/>
@@ -83,6 +122,9 @@
   <arg name="blue_min_pixel_height" default="10"/>
   <arg name="blue_min_aspect" default="0.25"/>
   <arg name="blue_max_aspect" default="1.70"/>
+  <arg name="blue_reject_vertical_stripes" default="false"/>
+  <arg name="blue_roi_top_ratio" default="0.0"/>
+  <arg name="blue_roi_bottom_ratio" default="1.0"/>
   <arg name="blue_confirm_frames" default="3"/>
   <arg name="blue_clear_frames" default="6"/>
   <arg name="blue_h_min" default="100"/>
@@ -107,17 +149,33 @@
   <arg name="black_line_timeout" default="0.6"/>
   <arg name="approach_standoff" default="0.65"/>
   <arg name="approach_clearance" default="0.46"/>
+  <!-- Optional wall-relative parking; enable for the supervised finish test. -->
+  <arg name="wall_parking_enabled" default="false"/>
+  <arg name="wall_parking_standoff" default="0.56"/>
+  <arg name="wall_parking_xy_tolerance" default="0.04"/>
+  <arg name="wall_parking_yaw_tolerance" default="0.08"/>
+  <arg name="visual_tracking_parking_enabled" default="false"/>
+  <arg name="visual_stop_area_ratio" default="0.16"/>
+  <arg name="visual_facing_tolerance_deg" default="5.0"/>
+  <arg name="visual_approach_standoff" default="0.48"/>
+  <arg name="visual_approach_step" default="0.05"/>
+  <arg name="visual_goal_xy_tolerance" default="0.04"/>
+  <arg name="visual_goal_yaw_tolerance" default="0.08"/>
+  <arg name="visual_goal_update_period" default="1.0"/>
   <arg name="search_spacing" default="1.50"/>
   <arg name="search_clearance" default="0.50"/>
+  <arg name="search_goal_timeout" default="30.0"/>
 
   <!-- ============ 1. 硬件层 ============ -->
 
   <!-- STM32 串口桥（默认模式=normal，只监听 /cmd_vel） -->
-  <node pkg="stm32_bridge" type="serial_bridge_node" name="serial_bridge" output="screen">
+  <node pkg="stm32_bridge" type="serial_bridge_node" name="serial_bridge" output="screen" required="true" clear_params="true">
     <param name="port" value="$(arg port)"/>
     <param name="baud" value="$(arg baud)"/>
     <param name="max_v" value="$(arg max_v)"/>
-    <param name="max_w" value="0.75"/>
+    <param name="max_w" value="$(arg max_w)"/>
+    <param name="cmd_max_v" value="$(arg max_v)"/>
+    <param name="cmd_max_w" value="$(arg max_w)"/>
     <param name="angular_command_sign" value="$(arg angular_command_sign)"/>
     <param name="safety_enable" value="$(arg safety_enable)"/>
     <param name="safety_stop_distance" value="$(arg safety_stop_distance)"/>
@@ -127,15 +185,17 @@
     <param name="safety_prediction_time" value="$(arg safety_prediction_time)"/>
     <param name="safety_prediction_step" value="0.03"/>
     <param name="safety_collision_padding" value="$(arg safety_collision_padding)"/>
-    <param name="navigation_allow_reverse" value="false"/>
+    <param name="navigation_allow_reverse" value="$(arg controlled_reverse_enabled)"/>
+    <param name="navigation_reverse_max_speed" value="0.15"/>
     <param name="joystick_reverse_max_speed" value="0.15"/>
     <param name="vehicle_front_x" value="$(arg vehicle_front_x)"/>
     <param name="vehicle_rear_x" value="$(arg vehicle_rear_x)"/>
     <param name="vehicle_half_width" value="$(arg vehicle_half_width)"/>
-    <param name="vehicle_footprint_padding" value="0.02"/>
-    <!-- 车体半宽0.24m，加3cm预测安全余量。原先按障碍到轮轴距离进行
-         圆形判断，会误禁实际扫不到障碍物的转弯。 -->
-    <param name="safety_half_width" value="0.27"/>
+    <!-- Filter only physical chassis returns; keep external near-wall returns. -->
+    <param name="vehicle_footprint_padding" value="0.0"/>
+    <!-- 方向检测半宽与车体半宽+碰撞padding一致，避免多出的侧边带
+         将斜前方墙角当成直行阻挡；转弯仍检查完整真实车体扫掠。 -->
+    <param name="safety_half_width" value="$(eval float(arg('vehicle_half_width')) + float(arg('safety_collision_padding')))"/>
     <param name="laser_x" value="$(arg laser_x)"/>
     <param name="laser_y" value="$(arg laser_y)"/>
     <param name="laser_yaw" value="$(arg laser_yaw)"/>
@@ -154,7 +214,7 @@
   </include>
 
   <!-- 与建图完全相同的车体自反射过滤，AMCL/代价地图只使用 /scan。 -->
-  <node pkg="stm32_bridge" type="scan_self_filter_node" name="scan_self_filter" output="screen">
+  <node pkg="stm32_bridge" type="scan_self_filter_node" name="scan_self_filter" output="screen" clear_params="true">
     <param name="input_topic" value="/scan_raw"/>
     <param name="output_topic" value="/scan"/>
     <param name="laser_x" value="$(arg laser_x)"/>
@@ -163,12 +223,16 @@
     <param name="vehicle_front_x" value="$(arg vehicle_front_x)"/>
     <param name="vehicle_rear_x" value="$(arg vehicle_rear_x)"/>
     <param name="vehicle_half_width" value="$(arg vehicle_half_width)"/>
-    <param name="padding" value="0.02"/>
+    <!-- Collision clearance belongs to the safety/planner checks, not this mask. -->
+    <param name="padding" value="0.0"/>
+    <rosparam if="$(eval arg('lidar_self_echo_config') != '')"
+              command="load" file="$(arg lidar_self_echo_config)"/>
   </node>
 
   <!-- 摄像头 -->
   <include file="$(find maze_bridge)/launch/usb_cam.launch">
     <arg name="show_image" value="false"/>
+    <arg name="respawn" value="$(arg camera_respawn)"/>
     <arg name="video_device" value="$(arg camera_device)"/>
     <arg name="camera_frame_id" value="$(arg camera_frame_id)"/>
     <arg name="camera_info_url" value="$(arg camera_info_url)"/>
@@ -183,6 +247,9 @@
     <param name="min_pixel_height" value="$(arg blue_min_pixel_height)"/>
     <param name="min_aspect" value="$(arg blue_min_aspect)"/>
     <param name="max_aspect" value="$(arg blue_max_aspect)"/>
+    <param name="reject_vertical_stripes" value="$(arg blue_reject_vertical_stripes)"/>
+    <param name="roi_top_ratio" value="$(arg blue_roi_top_ratio)"/>
+    <param name="roi_bottom_ratio" value="$(arg blue_roi_bottom_ratio)"/>
     <param name="confirm_frames" value="$(arg blue_confirm_frames)"/>
     <param name="clear_frames" value="$(arg blue_clear_frames)"/>
     <param name="h_min" value="$(arg blue_h_min)"/>
@@ -218,6 +285,7 @@
     <param name="baud" value="$(arg gimbal_baud)"/>
     <param name="required" value="$(arg gimbal_required)"/>
     <param name="auto_enable" value="$(arg gimbal_auto_enable)"/>
+    <param name="require_status_checksum" value="$(arg gimbal_require_status_checksum)"/>
     <param name="center_on_connect" value="true"/>
     <param name="publish_camera_tf" value="true"/>
     <param name="base_frame" value="base_footprint"/>
@@ -231,6 +299,16 @@
     <param name="pan_to_ros_sign" value="$(arg gimbal_pan_to_ros_sign)"/>
     <param name="invert_target_x" value="$(arg gimbal_invert_target_x)"/>
     <param name="tilt_to_ros_sign" value="$(arg gimbal_tilt_to_ros_sign)"/>
+    <param name="tilt_min_deg" value="$(arg gimbal_tilt_min_deg)"/>
+    <param name="tilt_max_deg" value="$(arg gimbal_tilt_max_deg)"/>
+    <param name="default_tilt_deg" value="$(arg gimbal_default_tilt_deg)"/>
+    <param name="min_target_down_deg" value="$(arg gimbal_min_target_down_deg)"/>
+    <param name="fallback_hfov_deg" value="$(arg fallback_hfov_deg)"/>
+    <param name="yaw_feedforward_sec" value="$(arg gimbal_yaw_feedforward_sec)"/>
+    <param name="max_yaw_feedforward_px" value="$(arg gimbal_max_yaw_feedforward_px)"/>
+    <param name="avoid_status_tx_window" value="$(arg gimbal_avoid_status_tx_window)"/>
+    <param name="status_period_est_sec" value="$(arg gimbal_status_period_est_sec)"/>
+    <param name="turn_search_bias_enabled" value="$(arg gimbal_turn_search_bias_enabled)"/>
   </node>
 
   <!-- ============ 3. 建图与导航层 ============ -->
@@ -284,11 +362,16 @@
       <param name="odom_frame_id" value="odom"/>
       <param name="global_frame_id" value="map"/>
       <param name="use_map_topic" value="true"/>
-      <param name="min_particles" value="100"/>
-      <param name="max_particles" value="500"/>
-      <param name="kld_err" value="0.05"/>
-      <param name="update_min_d" value="0.1"/>
-      <param name="update_min_a" value="0.05"/>
+      <param name="odom_model_type" value="diff-corrected"/>
+      <param name="odom_alpha1" value="0.35"/>
+      <param name="odom_alpha2" value="0.2"/>
+      <param name="odom_alpha3" value="0.2"/>
+      <param name="odom_alpha4" value="0.2"/>
+      <param name="min_particles" value="500"/>
+      <param name="max_particles" value="2500"/>
+      <param name="kld_err" value="0.02"/>
+      <param name="update_min_d" value="0.02"/>
+      <param name="update_min_a" value="0.02"/>
       <param name="resample_interval" value="1"/>
       <param name="transform_tolerance" value="0.3"/>
       <param name="recovery_alpha_slow" value="0.0"/>
@@ -303,20 +386,32 @@
       <param name="laser_max_range" value="10.0"/>
       <param name="laser_model_type" value="likelihood_field"/>
       <param name="laser_likelihood_max_dist" value="2.0"/>
+      <!-- Avoid particle collapse on turning slip while keeping wall alignment sharp. -->
+      <param name="laser_max_beams" value="60"/>
+      <param name="laser_sigma_hit" value="0.08"/>
+      <param name="laser_z_hit" value="0.9"/>
+      <param name="laser_z_rand" value="0.1"/>
+      <param name="force_update_after_initialpose" value="true"/>
     </node>
+    <!-- Localization must be able to converge before a blocked robot moves. -->
+    <node pkg="maze_bridge" type="stationary_amcl_update.py" name="stationary_amcl_update" output="screen"/>
 
-    <!-- move_base + TEB 局部规划。TEB可以在一条轨迹中表达先接近、再原地
-         转向、再前进，解决DWA在紧凑回头弯只能采样恒定圆弧而无解的问题。 -->
-    <node pkg="move_base" type="move_base" name="move_base" output="screen">
-      <param name="base_global_planner" value="navfn/NavfnROS"/>
-      <param name="base_local_planner" value="teb_local_planner/TebLocalPlannerROS"/>
-      <!-- 全局路径持续重算，不是只在接收目标点时计算一次。新增障碍进入
-           global_costmap 后，最迟约0.2秒开始生成绕行路径。 -->
-      <param name="controller_frequency" value="12.0"/>
-      <param name="planner_frequency" value="5.0"/>
+    <!-- 平滑全局参考提前入弯；TEB处理速度、角加速度和近场避障。
+         差速车在确有需要且可行时仍可进行安全的原地朝向调整。 -->
+    <node pkg="move_base" type="move_base" name="move_base" output="screen" clear_params="true">
+      <remap from="cmd_vel" to="$(arg navigation_cmd_vel_topic)"/>
+      <param name="base_global_planner" value="$(eval 'maze_smooth_planner/SmoothGlobalPlanner' if arg('smooth_global_plan') else 'global_planner/GlobalPlanner')"/>
+      <param name="base_local_planner" value="$(eval 'maze_smooth_planner/ForwardTebLocalPlanner' if arg('forward_only_local_planner') else 'teb_local_planner/TebLocalPlannerROS')"/>
+      <!-- Planning previews must use the same occupied space as navigation;
+           the upstream service otherwise clears a window around the robot. -->
+      <param name="make_plan_clear_costmap" value="false"/>
+      <param name="make_plan_add_unreachable_goal" value="false"/>
+      <!-- 按5Hz请求重算全局参考；实际响应还受计算和调度耗时影响。 -->
+      <param name="controller_frequency" value="10.0"/>
+      <param name="planner_frequency" value="2.0"/>
       <!-- 动态障碍和紧凑弯口允许短时等待/重优化，不再5秒就永久放弃目标。 -->
       <param name="controller_patience" value="15.0"/>
-      <param name="planner_patience" value="10.0"/>
+      <param name="planner_patience" value="4.0"/>
       <param name="oscillation_timeout" value="12.0"/>
       <param name="oscillation_distance" value="0.05"/>
       <param name="shutdown_costmaps" value="false"/>
@@ -328,26 +423,64 @@
         - name: clear_dynamic_obstacles
           type: clear_costmap_recovery/ClearCostmapRecovery
       </rosparam>
-      <!-- reset_distance=0 清空整个 obstacle_layer；静态地图层不受影响，
-           下一帧雷达会重新标记真实障碍，串口安全层仍直接用实时雷达兜底。 -->
-      <param name="clear_dynamic_obstacles/reset_distance" value="0.0"/>
+      <!-- 保留车周围4m方形内的观测，覆盖完整局部窗口。盲区里的箱子不能
+           因恢复动作被忘记；附近旧观测仅由真实清障射线释放。 -->
+      <param name="clear_dynamic_obstacles/reset_distance" value="1.5"/>
+      <param name="clear_dynamic_obstacles/invert_area_to_clear" value="false"/>
       <param name="clear_dynamic_obstacles/affected_maps" value="both"/>
       <rosparam param="clear_dynamic_obstacles/layer_names">[obstacle_layer]</rosparam>
-      <!-- Navfn只在已知自由空间规划，并要求目标落在可行走区域。 -->
-      <param name="NavfnROS/allow_unknown" value="false"/>
-      <param name="NavfnROS/default_tolerance" value="0.05"/>
+      <!-- 带障碍代价的全局选路，避免贴内侧切角；转向运动学由TEB处理。 -->
+      <rosparam file="$(find maze_bridge)/launch/global_planner_params.yaml" command="load"/>
+      <rosparam if="$(arg smooth_global_plan)" file="$(find maze_bridge)/launch/smooth_global_planner_params.yaml" command="load"/>
 
       <!-- 全局代价地图 -->
       <rosparam file="$(find maze_bridge)/launch/costmap_common_params.yaml" command="load" ns="global_costmap"/>
       <rosparam file="$(find maze_bridge)/launch/costmap_common_params.yaml" command="load" ns="local_costmap"/>
       <rosparam file="$(find maze_bridge)/launch/local_costmap_params.yaml" command="load"/>
       <rosparam file="$(find maze_bridge)/launch/global_costmap_params.yaml" command="load"/>
-      <rosparam file="$(find maze_bridge)/launch/teb_local_planner_params.yaml" command="load"/>
+      <rosparam if="$(arg corner_clearance)" file="$(find maze_bridge)/launch/corner_clearance_costmap_params.yaml" command="load"/>
+      <rosparam file="$(arg teb_params_file)" command="load"/>
+      <param if="$(arg smooth_global_plan)" name="SmoothGlobalPlanner/allow_reverse" value="$(arg controlled_reverse_enabled)"/>
+      <param name="ForwardTebLocalPlanner/allow_controlled_reverse" value="$(arg controlled_reverse_enabled)"/>
+      <param name="ForwardTebLocalPlanner/max_reverse_speed" value="0.15"/>
+      <param name="ForwardTebLocalPlanner/max_continuous_reverse_dist" value="0.40"/>
+      <param name="ForwardTebLocalPlanner/reverse_check_horizon" value="0.60"/>
+      <param name="ForwardTebLocalPlanner/reverse_collision_padding" value="0.02"/>
+      <param unless="$(arg controlled_reverse_enabled)" name="TebLocalPlannerROS/allow_init_with_backwards_motion" value="false"/>
+      <param unless="$(arg controlled_reverse_enabled)" name="TebLocalPlannerROS/max_vel_x_backwards" value="0.01"/>
+      <param unless="$(arg controlled_reverse_enabled)" name="TebLocalPlannerROS/weight_kinematics_forward_drive" value="1000.0"/>
+      <!-- Keep genuinely unobserved cells unknown during reverse. The saved map
+           supplies known space under the chassis and in the lidar blind sector. -->
+      <param if="$(arg controlled_reverse_enabled)" name="local_costmap/track_unknown_space" value="true"/>
+      <param if="$(arg controlled_reverse_enabled)" name="local_costmap/obstacle_layer/footprint_clearing_enabled" value="false"/>
+      <param if="$(arg controlled_reverse_enabled)" name="global_costmap/track_unknown_space" value="true"/>
+      <param if="$(arg controlled_reverse_enabled)" name="global_costmap/obstacle_layer/footprint_clearing_enabled" value="false"/>
+      <rosparam if="$(arg controlled_reverse_enabled)" param="local_costmap/plugins">
+        - {name: static_layer, type: "costmap_2d::StaticLayer"}
+        - {name: obstacle_layer, type: "costmap_2d::ObstacleLayer"}
+        - {name: inflation_layer, type: "costmap_2d::InflationLayer"}
+      </rosparam>
+      <!-- A lower planner limit can be set without changing the bridge limit. -->
+      <param name="TebLocalPlannerROS/max_vel_x" value="$(eval min(float(arg('max_nav_v')), float(arg('max_v'))))"/>
+      <param name="TebLocalPlannerROS/max_vel_theta" value="$(eval min(float(arg('max_nav_w')), float(arg('max_w'))))"/>
     </node>
 
     <!-- 加载地图 -->
     <node pkg="map_server" type="map_server" name="map_server" 
           args="$(arg map_file)"/>
+    <group if="$(arg corner_clearance)" ns="corner_clearance">
+      <node pkg="maze_bridge" type="corner_clearance_map.py" name="map_provider" required="true" output="screen">
+        <param name="map_file" value="$(arg map_file)"/>
+        <param name="mask_file" value="$(arg corner_clearance_map)"/>
+        <param name="extra_clearance" value="$(arg corner_extra_clearance)"/>
+        <param name="include_wall_endpoints" value="$(arg wall_endpoint_clearance)"/>
+        <param name="wall_endpoint_radius" value="$(arg wall_endpoint_radius)"/>
+        <param name="minimum_wall_length" value="$(arg corner_minimum_wall_length)"/>
+        <param name="minimum_turn_degrees" value="$(arg corner_minimum_turn_degrees)"/>
+        <param name="scope" value="$(arg corner_scope)"/>
+        <rosparam param="bounds" subst_value="true">$(arg corner_bounds)</rosparam>
+      </node>
+    </group>
 
     <!-- 自动蓝纸任务只允许在 navigation 模式中启动。节点还会等待
          move_base、地图、相机图像和满足阈值的 AMCL 定位。 -->
@@ -369,8 +502,21 @@
         <param name="fallback_hfov_deg" value="$(arg fallback_hfov_deg)"/>
         <param name="approach_standoff" value="$(arg approach_standoff)"/>
         <param name="approach_clearance" value="$(arg approach_clearance)"/>
+        <param name="wall_parking_enabled" value="$(arg wall_parking_enabled)"/>
+        <param name="wall_parking_standoff" value="$(arg wall_parking_standoff)"/>
+        <param name="wall_parking_xy_tolerance" value="$(arg wall_parking_xy_tolerance)"/>
+        <param name="wall_parking_yaw_tolerance" value="$(arg wall_parking_yaw_tolerance)"/>
+        <param name="visual_tracking_parking_enabled" value="$(arg visual_tracking_parking_enabled)"/>
+        <param name="visual_stop_area_ratio" value="$(arg visual_stop_area_ratio)"/>
+        <param name="visual_facing_tolerance_deg" value="$(arg visual_facing_tolerance_deg)"/>
+        <param name="visual_approach_standoff" value="$(arg visual_approach_standoff)"/>
+        <param name="visual_approach_step" value="$(arg visual_approach_step)"/>
+        <param name="visual_goal_xy_tolerance" value="$(arg visual_goal_xy_tolerance)"/>
+        <param name="visual_goal_yaw_tolerance" value="$(arg visual_goal_yaw_tolerance)"/>
+        <param name="visual_goal_update_period" value="$(arg visual_goal_update_period)"/>
         <param name="search_spacing" value="$(arg search_spacing)"/>
         <param name="search_clearance" value="$(arg search_clearance)"/>
+        <param name="search_goal_timeout" value="$(arg search_goal_timeout)"/>
         <param name="line_guidance_enabled" value="$(arg line_guidance_enabled)"/>
         <param name="waypoint_observation_time" value="$(arg waypoint_observation_time)"/>
         <param name="line_scan_hold_time" value="$(arg line_scan_hold_time)"/>
@@ -387,4 +533,7 @@
     <remap from="/goal" to="/move_base_simple/goal"/>
   </node>
 
+  <!-- Applied last so every collision consumer receives the same outline. -->
+  <rosparam if="$(arg use_stl_footprint)"
+            file="$(arg footprint_file)" command="load"/>
 </launch>
