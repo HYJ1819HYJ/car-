@@ -1,7 +1,9 @@
 #include <gtest/gtest.h>
 #include <maze_planner/direct_reactive_policy.h>
+#include <maze_planner/plan_failure_escape.h>
 
 #include <cmath>
+#include <vector>
 
 namespace {
 maze_planner::ReactiveInput visible(double bearing, double area) {
@@ -11,6 +13,28 @@ maze_planner::ReactiveInput visible(double bearing, double area) {
   input.contour_ratio = area;
   input.target_front_distance = 2.0;
   input.footprint.padding = .03;
+  return input;
+}
+
+stm32_bridge::SafetyFootprint rectangularFootprint() {
+  stm32_bridge::SafetyFootprint footprint;
+  footprint.front = 0.3483;
+  footprint.rear = -0.1517;
+  footprint.half_width = 0.24;
+  footprint.padding = 0.0;
+  return footprint;
+}
+
+std::vector<stm32_bridge::SafetyPoint> wall(double x, double y0, double y1) {
+  std::vector<stm32_bridge::SafetyPoint> points;
+  for (double y = y0; y <= y1 + 1e-9; y += 0.02)
+    points.push_back({x, y});
+  return points;
+}
+
+maze_planner::PlanFailureEscapeInput escapeInput() {
+  maze_planner::PlanFailureEscapeInput input;
+  input.footprint = rectangularFootprint();
   return input;
 }
 }
@@ -172,6 +196,46 @@ TEST(DirectReactive, ParkZoneLargeBearingTurnsTightlyInsteadOfOvershooting) {
   EXPECT_GT(std::fabs(near_limit.w), std::fabs(taper_bearing));
 }
 
+TEST(DirectReactive, FovSafeAimKeepsObliqueMarkerInsideCamera) {
+  // Map02 r2/r3: handoff at yaw -0.89/-0.94 rad with the blue marker already
+  // ~25-35 deg to the right, while the finish-box-center aim point lay to the
+  // robot's left. The old policy followed the aim and rotated the marker past
+  // the 37.5 deg half-HFOV (4.9-5.0 s SEARCH freeze). An aim that turns away
+  // from a marker near the FOV edge must blend back toward the observed marker.
+  EXPECT_DOUBLE_EQ(maze_planner::fovSafeAimBearing(0.30, -0.20), 0.30);
+  EXPECT_DOUBLE_EQ(maze_planner::fovSafeAimBearing(0.30, 0.40), 0.30);
+  EXPECT_NEAR(maze_planner::fovSafeAimBearing(0.30, -0.68), -0.68, 1e-9);
+  const double blended = maze_planner::fovSafeAimBearing(0.30, -0.55);
+  EXPECT_LT(blended, -0.10);
+  EXPECT_GT(blended, -0.55);
+}
+
+TEST(DirectReactive, TerminalAimDoesNotRotateObliqueMarkerOutOfView) {
+  maze_planner::ReactiveParameters p;
+  p.terminal_only = true;
+  p.max_speed = 1.30;
+  p.max_turn = 1.75;
+  p.aim_finish_box_center = true;
+  p.metric_stop_depth_min = 0.42;
+  p.metric_stop_depth_max = 0.66;
+  p.max_parking_yaw_rad = 45.0 * M_PI / 180.0;
+  p.min_finish_box_coverage = 0.75;
+  auto input = visible(-0.55, .04);
+  input.wall_valid = true;
+  input.wall_outward = {-1.0, 0.0};
+  // The fitted wall sits left of the robot while the near-field blue sheet is
+  // seen at -0.55 rad: following the raw box-center aim would turn left.
+  input.wall_marker = {1.15, 0.20};
+  input.front_clearance = 1.0;
+  const auto command = maze_planner::reactiveVisualCommand(input, p, 0, 1);
+  EXPECT_STREQ(command.state, "APPROACH");
+  EXPECT_GT(command.v, 0.0);
+  EXPECT_LE(command.w, 0.0);
+  const double raw_aim = std::atan2(0.20, 1.15 - p.finish_box_center_depth);
+  const double steer = maze_planner::wallAlignedSteeringBearing(input, p);
+  EXPECT_LT(std::fabs(steer - input.bearing), std::fabs(raw_aim - input.bearing));
+}
+
 TEST(DirectReactive, SearchesWhenTheTargetIsAbsent) {
   maze_planner::ReactiveParameters p;
   maze_planner::ReactiveInput input;
@@ -179,6 +243,23 @@ TEST(DirectReactive, SearchesWhenTheTargetIsAbsent) {
   EXPECT_STREQ(command.state, "SEARCH");
   EXPECT_DOUBLE_EQ(command.v, 0.0);
   EXPECT_LT(command.w, 0.0);
+}
+
+TEST(DirectReactive, SearchStartsBaseRotationWhenGimbalIsNotSweeping) {
+  // The simulation gimbal never moves (pan fixed at 0). Waiting the full 2.6 s
+  // gimbal hold before rotating froze Map02 r2/r3 for 4.9-5.0 s. When the
+  // gimbal is not actually sweeping, start the base sweep after 0.35 s, and
+  // rotate well above the ~0.30 rad/s chassis stiction knee.
+  maze_planner::ReactiveParameters p;
+  p.max_turn = 1.40;
+  EXPECT_FALSE(maze_planner::searchBaseTurnAllowed(0.34, false, 2.6));
+  EXPECT_TRUE(maze_planner::searchBaseTurnAllowed(0.36, false, 2.6));
+  EXPECT_FALSE(maze_planner::searchBaseTurnAllowed(2.55, true, 2.6));
+  EXPECT_TRUE(maze_planner::searchBaseTurnAllowed(2.61, true, 2.6));
+  EXPECT_NEAR(maze_planner::searchTurnSpeed(p), 0.80, 1e-9);
+  EXPECT_GE(maze_planner::searchTurnSpeed(p), 0.30);
+  p.max_turn = 0.50;
+  EXPECT_NEAR(maze_planner::searchTurnSpeed(p), 0.50, 1e-9);
 }
 
 TEST(DirectReactive, SteersTowardWallNormalCenterlineAndTapersSpeedNearStop) {
@@ -457,6 +538,112 @@ TEST(DirectReactive, ObliqueParkingStopsInsideFinishWithoutAlignSpin) {
   EXPECT_STREQ(maze_planner::reactiveVisualCommand(strict_pinned, p, 0, 1, false).state, "BLOCKED");
 }
 
+
+TEST(PlanFailureEscape, RequiresContinuousPlanFailureAndNoProgress) {
+  EXPECT_FALSE(maze_planner::planFailureEscapeDue(false, 5.0, 5.0, 0.35, true));
+  EXPECT_FALSE(maze_planner::planFailureEscapeDue(true, 0.9, 5.0, 0.35, true));
+  EXPECT_FALSE(maze_planner::planFailureEscapeDue(true, 5.0, 1.1, 0.35, true));
+  EXPECT_FALSE(maze_planner::planFailureEscapeDue(true, 5.0, 5.0, 0.0, true));
+  EXPECT_FALSE(maze_planner::planFailureEscapeDue(true, 5.0, 5.0, 0.35, false));
+  EXPECT_TRUE(maze_planner::planFailureEscapeDue(true, 1.0, 1.2, 0.35, true));
+}
+
+TEST(PlanFailureEscape, EscalatesOnTimeoutAndStopsAfterMinimalCheckedMotion) {
+  EXPECT_FALSE(maze_planner::planFailureEscapeFinished(0.2, 0.2, 0.5, true));
+  EXPECT_FALSE(maze_planner::planFailureEscapeFinished(0.45, 0.12, 0.3, true));
+  EXPECT_TRUE(maze_planner::planFailureEscapeFinished(0.55, 0.12, 0.0, false));
+  EXPECT_TRUE(maze_planner::planFailureEscapeFinished(0.55, 0.0, 0.25, false));
+  EXPECT_TRUE(maze_planner::planFailureEscapeFinished(0.55, 0.0, 0.0, true));
+  EXPECT_TRUE(maze_planner::planFailureEscapeFinished(0.9, 0.0, 0.0, false));
+}
+
+TEST(PlanFailureEscape, PicksClearanceIncreasingReverseWhenFrontPinned) {
+  auto input = escapeInput();
+  input.obstacles = wall(0.385, -0.30, 0.30);
+  const auto choice = maze_planner::selectPlanFailureEscape(input);
+  ASSERT_TRUE(choice.moving);
+  EXPECT_TRUE(choice.reverse);
+  EXPECT_DOUBLE_EQ(choice.v, -0.15);
+  EXPECT_DOUBLE_EQ(choice.w, 0.0);
+  EXPECT_GT(choice.clearance, 0.036);
+  EXPECT_STREQ(choice.kind, "REVERSE");
+}
+
+TEST(PlanFailureEscape, ReverseSpeedNeverExceedsTheHardFifteenCentimetreCap) {
+  auto input = escapeInput();
+  input.obstacles = wall(0.385, -0.30, 0.30);
+  input.reverse_speed = 0.50;
+  const auto choice = maze_planner::selectPlanFailureEscape(input);
+  ASSERT_TRUE(choice.moving);
+  EXPECT_DOUBLE_EQ(choice.v, -0.15);
+}
+
+TEST(PlanFailureEscape, PicksCheckedTurnAwayFromRearBlockedObstacle) {
+  auto input = escapeInput();
+  // Rear-left obstacle at 4.8 cm: reversing closes it, turning clockwise sweeps
+  // it away and increases the minimum /scan clearance.
+  input.obstacles = {{-0.20, 0.05}, {-0.20, 0.10}, {-0.20, 0.15}};
+  const auto choice = maze_planner::selectPlanFailureEscape(input);
+  ASSERT_TRUE(choice.moving);
+  EXPECT_FALSE(choice.reverse);
+  EXPECT_DOUBLE_EQ(choice.v, 0.0);
+  EXPECT_LT(choice.w, 0.0);
+  EXPECT_GT(choice.clearance, 0.048);
+  EXPECT_STREQ(choice.kind, "TURN");
+}
+
+TEST(PlanFailureEscape, StaysStillWhenBoxedInOrNotChecked) {
+  auto boxed = escapeInput();
+  boxed.obstacles = wall(0.40, -0.30, 0.30);
+  const auto rear = wall(-0.20, -0.30, 0.30);
+  boxed.obstacles.insert(boxed.obstacles.end(), rear.begin(), rear.end());
+  for (double x = -0.30; x <= 0.50; x += 0.02) {
+    boxed.obstacles.push_back({x, 0.29});
+    boxed.obstacles.push_back({x, -0.29});
+  }
+  const auto boxed_choice = maze_planner::selectPlanFailureEscape(boxed);
+  EXPECT_FALSE(boxed_choice.moving);
+  EXPECT_DOUBLE_EQ(boxed_choice.v, 0.0);
+  EXPECT_DOUBLE_EQ(boxed_choice.w, 0.0);
+  EXPECT_STREQ(boxed_choice.kind, "BLOCKED");
+
+  // No live scan points: never move unchecked.
+  const auto unchecked = maze_planner::selectPlanFailureEscape(escapeInput());
+  EXPECT_FALSE(unchecked.moving);
+  EXPECT_DOUBLE_EQ(unchecked.v, 0.0);
+  EXPECT_DOUBLE_EQ(unchecked.w, 0.0);
+}
+
+TEST(PlanFailureEscape, RefusesToMoveWhileInsideTheThreeCentimetreSafetyPadding) {
+  auto input = escapeInput();
+  // 2.17 cm from the nose: already inside the 3 cm padding at t=0, so the
+  // 24-vertex padded sweep rejects every candidate (serial_bridge would too).
+  input.obstacles = wall(0.37, -0.30, 0.30);
+  const auto choice = maze_planner::selectPlanFailureEscape(input);
+  EXPECT_FALSE(choice.moving);
+  EXPECT_DOUBLE_EQ(choice.v, 0.0);
+  EXPECT_DOUBLE_EQ(choice.w, 0.0);
+}
+
+TEST(PlanFailureEscape, DefersApproachPreemptionInATightPassageButNotForever) {
+  maze_planner::ApproachStagingInput input;
+  EXPECT_FALSE(maze_planner::shouldDeferApproachForStaging(input));
+  input.search_goal_active = true;
+  input.search_plan_healthy = true;
+  input.current_pose_roomy = false;
+  EXPECT_TRUE(maze_planner::shouldDeferApproachForStaging(input));
+  input.current_pose_roomy = true;
+  EXPECT_FALSE(maze_planner::shouldDeferApproachForStaging(input));
+  input.current_pose_roomy = false;
+  input.search_plan_healthy = false;
+  EXPECT_FALSE(maze_planner::shouldDeferApproachForStaging(input));
+  input.search_plan_healthy = true;
+  input.deferred_seconds = maze_planner::kApproachStagingMaxDeferSec + 0.01;
+  EXPECT_FALSE(maze_planner::shouldDeferApproachForStaging(input));
+  input.search_goal_active = false;
+  input.deferred_seconds = 0.0;
+  EXPECT_FALSE(maze_planner::shouldDeferApproachForStaging(input));
+}
 
 int main(int argc, char** argv) {
   testing::InitGoogleTest(&argc, argv);

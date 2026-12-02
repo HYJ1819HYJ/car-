@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 #include <maze_smooth_planner/smoother.h>
+#include <maze_smooth_planner/forward_teb_helpers.h>
 #include <maze_planner/corridor_explorer.h>
 #include <chrono>
 #include <costmap_2d/cost_values.h>
@@ -588,4 +589,309 @@ TEST(Homotopy, SwitchesImmediatelyWhenPreviousBranchBlockedByNewObstacle) {
   EXPECT_FALSE(preferPreviousHomotopy(start, goal, upper, goal, lower, map, body(), cfg, retained));
   std::vector<Pose> suffix;
   EXPECT_FALSE(previousPlanSuffix(start, goal, upper, goal, map, body(), cfg, suffix));
+}
+
+namespace {
+// Lethal cells are addressed through their exact centre coordinate so the
+// escape/probe margins below are arithmetic, not raster luck. freeMap() has
+// 0.025 m cells whose centres are -2.9875 + 0.025*k (so 0.4125, 0.4375, ...).
+template <typename Predicate>
+void markBlocked(costmap_2d::Costmap2D& map, Predicate blocked) {
+  for (unsigned int y = 0; y < map.getSizeInCellsY(); ++y)
+    for (unsigned int x = 0; x < map.getSizeInCellsX(); ++x) {
+      double wx, wy;
+      map.mapToWorld(x, y, wx, wy);
+      if (blocked(wx, wy)) map.setCost(x, y, costmap_2d::LETHAL_OBSTACLE);
+    }
+}
+// Production values of the checked escape (see ForwardTebLocalPlanner).
+EscapeParams escapeParams(double plan_heading) {
+  EscapeParams p;
+  p.padding = .02;  // reverse_collision_padding
+  p.forward_horizon = .40;
+  p.turn_horizon = .40;
+  p.reverse_horizon = .60;
+  p.max_reverse_speed = .15;
+  p.reverse_remaining = .40;
+  p.allow_reverse = true;
+  p.have_plan = true;
+  p.plan_heading = plan_heading;
+  return p;
+}
+}
+
+TEST(TebEscape, ForwardNudgeWhenForwardClear) {
+  auto map = freeMap();
+  const Pose start{0, 0, 0};
+  const auto escape = selectEscapeCommand(start, map, body(), escapeParams(0.0));
+  ASSERT_TRUE(escape.valid);
+  EXPECT_EQ(std::string(escape.mode), "teb_fail_forward_escape");
+  EXPECT_GT(escape.v, 0.0);
+  EXPECT_LE(escape.v, .28 + 1e-9);
+  // Nothing is in the way: the straight, fastest nudge scores best.
+  EXPECT_NEAR(escape.w, 0.0, 1e-9);
+  EXPECT_TRUE(poseFree({start.x + escape.v * .40, start.y, 0}, map, body(), 0));
+}
+
+TEST(TebEscape, TurnsInPlaceWhenForwardBlockedAndRotationClear) {
+  auto map = freeMap();
+  // Only the robot's left front quadrant is walled (lethal cells whose centres
+  // are x >= 0.4375 and y >= 0.0625), so the wall edge is x=0.425, y=0.050.
+  markBlocked(map, [](double wx, double wy) {
+    return wx >= .4375 - 1e-9 && wy >= .0625 - 1e-9;
+  });
+  // The body starts 0.15 rad off the wall normal: a creep drives its padded
+  // front-left corner 15..80 mm into the wall, while a rotation to -0.13 rad
+  // swings that corner along the wall and keeps the padded front edge at
+  // 0.403 m, i.e. 22 mm clear.
+  const Pose start{0, 0, .15};
+  ASSERT_TRUE(poseFree(start, map, body(), .02));
+  ASSERT_FALSE(poseFree(arcPose(start, .16, 0.0, .40), map, body(), .02));
+  ASSERT_FALSE(poseFree(arcPose(start, .28, 0.0, .40), map, body(), 0));
+  ASSERT_TRUE(poseFree({start.x, start.y, start.yaw - .28}, map, body(), .02));
+  EscapeParams p = escapeParams(-.6);
+  const auto escape = selectEscapeCommand(start, map, body(), p);
+  ASSERT_TRUE(escape.valid);
+  EXPECT_EQ(std::string(escape.mode), "teb_fail_turn_escape");
+  EXPECT_DOUBLE_EQ(escape.v, 0.0);
+  EXPECT_LT(escape.w, 0.0);  // toward the plan, never into the wall
+  EXPECT_TRUE(poseFree({start.x, start.y, start.yaw + escape.w * p.turn_horizon},
+                       map, body(), .02));
+}
+
+TEST(TebEscape, ReversesWhenFrontPinned) {
+  auto map = freeMap();
+  // First lethal cell centre x=0.4125 (cell spans 0.400..0.425): 5.2 cm gap.
+  markBlocked(map, [](double wx, double) { return wx >= .4125 - 1e-9; });
+  const Pose start{0, 0, 0};
+  ASSERT_TRUE(poseFree(start, map, body(), .02));
+  ASSERT_FALSE(poseFree({start.x, start.y, .28}, map, body(), .02));   // no rotation
+  ASSERT_FALSE(poseFree({start.x + .16 * .40, 0, 0}, map, body(), 0)); // no creep
+  ASSERT_TRUE(poseFree({start.x - .09, 0, 0}, map, body(), .02));      // rear clear
+  EscapeParams p = escapeParams(0.0);
+  const auto escape = selectEscapeCommand(start, map, body(), p);
+  ASSERT_TRUE(escape.valid);
+  EXPECT_EQ(std::string(escape.mode), "teb_fail_reverse_escape");
+  EXPECT_LT(escape.v, 0.0);
+  EXPECT_GE(escape.v, -.15 - 1e-9);
+  EXPECT_LE(-escape.v * p.reverse_horizon, .40 + 1e-9);
+  EXPECT_TRUE(poseFree({start.x - .09, start.y, 0}, map, body(), 0));
+}
+
+TEST(TebEscape, ReverseNeverExceedsRemainingContinuousBudget) {
+  auto map = freeMap();
+  markBlocked(map, [](double wx, double) { return wx >= .4125 - 1e-9; });
+  EscapeParams p = escapeParams(0.0);
+  p.reverse_remaining = .05;
+  const auto escape = selectEscapeCommand({0, 0, 0}, map, body(), p);
+  ASSERT_TRUE(escape.valid);
+  EXPECT_EQ(std::string(escape.mode), "teb_fail_reverse_escape");
+  EXPECT_NEAR(escape.v, -.05 / .60, 1e-9);  // speed shrinks to the budget left
+  EXPECT_LE(-escape.v * p.reverse_horizon, .05 + 1e-9);
+}
+
+TEST(TebEscape, RejectsEveryCandidateWhenFullyBoxedIn) {
+  auto map = freeMap();
+  markBlocked(map, [](double wx, double wy) {
+    return wx >= .4125 - 1e-9 || wx <= -.2125 + 1e-9 || std::abs(wy) >= .2625 - 1e-9;
+  });
+  const Pose start{0, 0, 0};
+  ASSERT_TRUE(poseFree(start, map, body(), 0.0));
+  EscapeParams p = escapeParams(0.0);
+  const auto escape = selectEscapeCommand(start, map, body(), p);
+  EXPECT_FALSE(escape.valid);
+  EXPECT_EQ(std::string(escape.mode), "teb_fail_all_blocked");
+  p.allow_reverse = false;
+  EXPECT_FALSE(selectEscapeCommand(start, map, body(), p).valid);
+}
+
+TEST(TebEscape, ReverseIsFoundWhenTheRearIsOpen) {
+  // Front wall 5.2 cm ahead, padding-free sides and an open rear: the only
+  // checked manoeuvre left is a bounded reverse, never an unchecked one.
+  auto map = freeMap();
+  markBlocked(map, [](double wx, double wy) {
+    return wx >= .4125 - 1e-9 || std::abs(wy) >= .2875 - 1e-9;
+  });
+  const Pose start{0, 0, 0};
+  ASSERT_TRUE(poseFree(start, map, body(), .02));
+  ASSERT_FALSE(poseFree({start.x + .16 * .40, 0, 0}, map, body(), 0));
+  const auto reverse = selectEscapeCommand(start, map, body(), escapeParams(0.0));
+  ASSERT_TRUE(reverse.valid);
+  EXPECT_EQ(std::string(reverse.mode), "teb_fail_reverse_escape");
+  EXPECT_LT(reverse.v, 0.0);
+  EXPECT_GE(reverse.v, -.15 - 1e-9);
+  // Reverse is only a fallback: it must not be reachable from the plan's side.
+  EscapeParams no_reverse = escapeParams(0.0);
+  no_reverse.allow_reverse = false;
+  EXPECT_FALSE(selectEscapeCommand(start, map, body(), no_reverse).valid);
+}
+
+TEST(TebEscape, RejectsEverythingWhenTheUnpaddedBodyAlreadyCollides) {
+  auto map = freeMap();
+  unsigned int x, y;
+  ASSERT_TRUE(map.worldToMap(0, 0, x, y));
+  map.setCost(x, y, costmap_2d::LETHAL_OBSTACLE);
+  ASSERT_FALSE(poseFree({0, 0, 0}, map, body(), 0.0));
+  for (bool allow_reverse : {false, true}) {
+    EscapeParams p = escapeParams(0.0);
+    p.allow_reverse = allow_reverse;
+    const auto escape = selectEscapeCommand({0, 0, 0}, map, body(), p);
+    EXPECT_FALSE(escape.valid);
+    EXPECT_EQ(std::string(escape.mode), "teb_fail_all_blocked");
+    EXPECT_DOUBLE_EQ(escape.v, 0.0);
+    EXPECT_DOUBLE_EQ(escape.w, 0.0);
+  }
+}
+
+TEST(TebEscape, PlanLookaheadHeadingFollowsTheLocalPlan) {
+  const std::vector<Pose> plan{{0, 0, 0}, {.30, 0, 0}, {.60, 0, 0}, {.90, 0, 0}};
+  double heading = 9.0;
+  ASSERT_TRUE(planLookaheadHeading(plan, {0, 0, M_PI}, .55, .80, &heading));
+  EXPECT_NEAR(heading, 0.0, 1e-9);
+  // A plan that ends before the lookahead still yields its final direction.
+  ASSERT_TRUE(planLookaheadHeading({{0, 0, 0}, {.20, .20, 0}}, {0, 0, 0}, .55, .80, &heading));
+  EXPECT_NEAR(heading, M_PI / 4, 1e-9);
+  // Stale plans far from the robot must not steer an escape.
+  EXPECT_FALSE(planLookaheadHeading(plan, {2.5, 2.5, 0}, .55, .80, &heading));
+  EXPECT_FALSE(planLookaheadHeading({}, {0, 0, 0}, .55, .80, &heading));
+}
+
+TEST(NarrowGate, BilateralGateCapsSpeedAndReleasesInTheOpen) {
+  auto map = freeMap();
+  // 0.675 m corridor: |y| >= 0.3375 leaves 0.675 m between the lethal edges.
+  markBlocked(map, [](double, double wy) { return std::abs(wy) >= .3375 - 1e-9; });
+  const auto gate = narrowClearanceSpeedLimit({0, 0, 0}, 1.35, 0.0, map, body());
+  EXPECT_STREQ(gate.reason, "bilateral_gate");
+  // A 0.65 m-class gate is now capped at 0.65 m/s, not the old 0.55 m/s that
+  // made Map06 pay 2.8 s and Map11 1.3 s.
+  EXPECT_NEAR(gate.cap, .65, .01);
+  EXPECT_NEAR(gate.scale, .65 / 1.35, .02);
+  EXPECT_LT(gate.scale, .60);
+  EXPECT_GT(gate.probe.width(), 0.0);
+  EXPECT_LT(gate.probe.width(), .20);
+
+  // 0.85 m between the lethal edges is wider than the 0.75 m release point:
+  // no gate cap remains, so medium/open corridors keep their TEB speed.
+  auto medium = freeMap();
+  markBlocked(medium, [](double, double wy) { return std::abs(wy) >= .4375 - 1e-9; });
+  EXPECT_DOUBLE_EQ(narrowClearanceSpeedLimit({0, 0, 0}, 1.35, 0.0, medium, body()).scale, 1.0);
+
+  // A 0.70 m passage is still a genuine gate, but the old band capped it at
+  // 0.65 m/s; it now keeps 0.82 m/s.  A 0.80 m medium corridor is untouched.
+  auto snug = freeMap();
+  markBlocked(snug, [](double, double wy) { return std::abs(wy) >= .36 - 1e-9; });
+  const auto snug_limit = narrowClearanceSpeedLimit({0, 0, 0}, 1.35, 0.0, snug, body());
+  EXPECT_STREQ(snug_limit.reason, "bilateral_gate");
+  EXPECT_NEAR(snug_limit.cap, .82, .03);
+  EXPECT_GT(snug_limit.scale, .60);
+  auto eighty = freeMap();
+  markBlocked(eighty, [](double, double wy) { return std::abs(wy) >= .4125 - 1e-9; });
+  EXPECT_DOUBLE_EQ(narrowClearanceSpeedLimit({0, 0, 0}, 1.35, 0.0, eighty, body()).scale, 1.0);
+
+  const auto open = freeMap();
+  const auto free_limit = narrowClearanceSpeedLimit({0, 0, 0}, 1.35, 0.0, open, body());
+  EXPECT_STREQ(free_limit.reason, "open");
+  EXPECT_DOUBLE_EQ(free_limit.scale, 1.0);
+  // Slow commands are left alone; the cap only trims fast TEB output.
+  EXPECT_DOUBLE_EQ(narrowClearanceSpeedLimit({0, 0, 0}, .50, 0.0, map, body()).scale, 1.0);
+  // A curved arc samples at least as narrow a section, so it is never faster;
+  // the scale is applied to v and w together by forward_teb, preserving it.
+  const auto turning = narrowClearanceSpeedLimit({0, 0, 0}, 1.35, .40, map, body());
+  EXPECT_LT(turning.scale, 1.0);
+  EXPECT_LE(turning.scale, gate.scale + 1e-9);
+}
+
+TEST(NarrowGate, PinchCapsSpeedButOneSidedWallsDoNot) {
+  auto pinch = freeMap();
+  // A single wall 2.5 cm outside the left flank: dangerous, not bilateral.
+  markBlocked(pinch, [](double, double wy) { return wy >= .2625 - 1e-9; });
+  const auto limit = narrowClearanceSpeedLimit({0, 0, 0}, 1.20, 0.0, pinch, body());
+  EXPECT_STREQ(limit.reason, "pinch");
+  EXPECT_LT(limit.probe.min_edge, .08);
+  EXPECT_LT(limit.scale, .65);
+  EXPECT_LE(limit.cap, 1.00 + 1e-9);
+
+  // Driving parallel to an open wall 30 cm away must never slow the robot,
+  // and neither must a wide (1.5 m) corridor.
+  auto wall = freeMap();
+  markBlocked(wall, [](double, double wy) { return wy >= .5475 - 1e-9; });
+  EXPECT_DOUBLE_EQ(narrowClearanceSpeedLimit({0, 0, 0}, 1.35, 0.0, wall, body()).scale, 1.0);
+  auto corridor = freeMap();
+  markBlocked(corridor, [](double, double wy) { return std::abs(wy) >= .7375 - 1e-9; });
+  EXPECT_DOUBLE_EQ(narrowClearanceSpeedLimit({0, 0, 0}, 1.35, 0.0, corridor, body()).scale, 1.0);
+}
+
+TEST(NarrowGate, TurningCornerGuardCapsOnlySharpTurnsNearObstacles) {
+  CorridorProbe probe;
+  // A 0.10 m one-sided clearance on a straight line: no corner cap.
+  probe.min_edge = .10;
+  EXPECT_FALSE(turningCornerSpeedLimit(probe, 1.75, 0.0).active);
+  EXPECT_FALSE(turningCornerSpeedLimit(probe, 1.75, .849).active);
+  // A sharp turn at 0.10 m ramps between 0.75 m/s at 0.08 m and 1.25 at 0.14.
+  const auto corner = turningCornerSpeedLimit(probe, 1.75, 1.20);
+  ASSERT_TRUE(corner.active);
+  EXPECT_NEAR(corner.cap, .75 + .5 * (.10 - .08) / (.14 - .08), 1e-9);
+  EXPECT_NEAR(corner.scale, corner.cap / 1.75, 1e-9);
+  // A right turn is symmetric: the guard looks at |w|, not its sign.
+  const auto right = turningCornerSpeedLimit(probe, 1.75, -1.20);
+  ASSERT_TRUE(right.active);
+  EXPECT_NEAR(right.cap, corner.cap, 1e-9);
+  // The ramp holds the 0.75 m/s floor below 0.08 m and releases at 0.14 m.
+  probe.min_edge = .08;
+  EXPECT_NEAR(turningCornerSpeedLimit(probe, 1.75, 1.20).cap, .75, 1e-9);
+  probe.min_edge = .1399;
+  const auto release = turningCornerSpeedLimit(probe, 1.75, 1.20);
+  ASSERT_TRUE(release.active);
+  EXPECT_LT(release.cap, 1.25);
+  EXPECT_GT(release.cap, 1.24);
+  probe.min_edge = .14;
+  EXPECT_FALSE(turningCornerSpeedLimit(probe, 1.75, 1.20).active);
+  probe.min_edge = .16;
+  EXPECT_FALSE(turningCornerSpeedLimit(probe, 1.75, 1.20).active);
+  // A command already below the cap is not trimmed, even at the tightest edge.
+  probe.min_edge = .08;
+  EXPECT_FALSE(turningCornerSpeedLimit(probe, .60, 1.20).active);
+  // The proven 1.35 m/s baseline must stay untouched; only the higher envelope
+  // this guard exists to protect is trimmed.
+  EXPECT_FALSE(turningCornerSpeedLimit(probe, 1.35, 1.20).active);
+  EXPECT_FALSE(turningCornerSpeedLimit(probe, 1.39, 1.20).active);
+  EXPECT_TRUE(turningCornerSpeedLimit(probe, 1.45, 1.20).active);
+  EXPECT_FALSE(turningCornerSpeedLimit(probe, 1.75, std::nan("")).active);
+}
+
+TEST(NarrowGate, CornerGuardLeavesStraightAndOpenTurnsAtFullCruise) {
+  // A single wall gives the 0.10 m-class outline clearance used by the guard.
+  auto map = freeMap();
+  markBlocked(map, [](double, double wy) { return wy >= .3525 - 1e-9; });
+  const auto straight = narrowClearanceSpeedLimit({0, 0, 0}, 1.75, 0.0, map, body());
+  EXPECT_DOUBLE_EQ(straight.scale, 1.0);
+  const auto right = narrowClearanceSpeedLimit({0, 0, 0}, 1.75, -1.20, map, body());
+  EXPECT_STREQ(right.reason, "turn_corner");
+  EXPECT_LT(right.scale, .70);
+  EXPECT_GE(right.scale, .50);
+  // A sharp turn in the open stays at full cruise: the guard is clearance-only.
+  const auto open = freeMap();
+  EXPECT_DOUBLE_EQ(narrowClearanceSpeedLimit({0, 0, 0}, 1.75, 1.20, open, body()).scale, 1.0);
+  EXPECT_DOUBLE_EQ(narrowClearanceSpeedLimit({0, 0, 0}, 1.75, -1.20, open, body()).scale, 1.0);
+}
+
+TEST(NarrowGate, ProbeAndEscapeStayInsideTheControlBudget) {
+  auto map = freeMap();
+  // A 0.525 m wide slot with a front and a rear wall: every candidate class
+  // is evaluated and rejected, which is the worst-case escape cost.
+  markBlocked(map, [](double wx, double wy) {
+    return wx >= .4125 - 1e-9 || wx <= -1.20 + 1e-9 || std::abs(wy) >= .2625 - 1e-9;
+  });
+  const Pose start{-.60, 0, 0};
+  const auto begin = std::chrono::steady_clock::now();
+  const int iterations = 200;
+  double total = 0.0;
+  for (int i = 0; i < iterations; ++i) {
+    total += narrowClearanceSpeedLimit(start, 1.35, .10, map, body()).scale;
+    total += selectEscapeCommand(start, map, body(), escapeParams(0.0)).valid ? 1.0 : 0.0;
+  }
+  const double ms = std::chrono::duration<double, std::milli>(
+      std::chrono::steady_clock::now() - begin).count();
+  std::cout << "probe+escape: " << ms / iterations << " ms/tick, sink=" << total << '\n';
+  EXPECT_LT(ms / iterations, 0.50);
 }

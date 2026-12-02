@@ -13,6 +13,16 @@ namespace maze_planner {
 
 constexpr double kDirectControlPeriod = .05;
 
+// The camera half-HFOV is 37.5 deg (0.655 rad). Start blending the finish-box
+// aim back toward the observed marker at 20 deg and follow the marker fully by
+// 36.7 deg, so an oblique handoff can never steer the marker out of view.
+constexpr double kMarkerFovGuardRad = 0.35;
+constexpr double kMarkerFovBlendRad = 0.64;
+// A gimbal that is genuinely sweeping buys up to `gimbal_sweep_hold_time`
+// before the base rotates. A fixed/stationary gimbal must not freeze the base.
+constexpr double kSearchNoGimbalHoldTime = 0.35;
+constexpr double kSearchTurnSpeed = 0.80;
+
 struct ReactiveParameters {
   double max_speed{0.10};
   double min_approach_speed{0.10};
@@ -61,6 +71,29 @@ struct ReactiveCommand {
 
 inline double clipped(double value, double limit) {
   return std::max(-limit, std::min(limit, value));
+}
+
+// If the aim bearing would turn the robot away from a marker that is already
+// close to the camera FOV edge, blend the aim back toward the marker bearing.
+// Same-side aims are untouched (turning toward the marker cannot lose it).
+inline double fovSafeAimBearing(double aim_bearing, double marker_bearing) {
+  if (aim_bearing * marker_bearing >= 0.0) return aim_bearing;
+  const double magnitude = std::fabs(marker_bearing);
+  if (magnitude <= kMarkerFovGuardRad) return aim_bearing;
+  const double blend = std::min(1.0, (magnitude - kMarkerFovGuardRad) /
+                                         (kMarkerFovBlendRad - kMarkerFovGuardRad));
+  return (1.0 - blend) * aim_bearing + blend * marker_bearing;
+}
+
+// The gimbal sweep only earns its hold time when the pan joint actually moves.
+inline bool searchBaseTurnAllowed(double elapsed, bool gimbal_sweeping,
+                                  double gimbal_hold_time) {
+  return elapsed >= (gimbal_sweeping ? gimbal_hold_time
+                                     : kSearchNoGimbalHoldTime);
+}
+
+inline double searchTurnSpeed(const ReactiveParameters& p) {
+  return std::min(kSearchTurnSpeed, p.max_turn);
 }
 
 inline bool reactivePathClear(const ReactiveInput& input, double v, double w,
@@ -192,7 +225,8 @@ inline double wallAlignedSteeringBearing(const ReactiveInput& input,
     if (normal_dist > aim_switch_depth) {
       const Point2 aim =
           input.wall_marker + p.finish_box_center_depth * input.wall_outward;
-      if (norm(aim) > 0.10) return std::atan2(aim.y, aim.x);
+      if (norm(aim) > 0.10)
+        return fovSafeAimBearing(std::atan2(aim.y, aim.x), input.bearing);
     }
     return input.bearing;
   }

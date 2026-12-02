@@ -126,6 +126,7 @@ class DirectVisualController {
     enabled_ = msg->data;
     cached_wall_time_ = ros::Time();
     search_start_ = ros::Time();
+    search_pan_valid_ = search_pan_swept_ = false;
     complete_ = false;
     aligning_ = false;
     avoid_side_ = 0;
@@ -239,11 +240,20 @@ class DirectVisualController {
       const auto predicted = maze_planner::rotate(cached_marker_ - odom_position_, -yaw_);
       const auto normal = maze_planner::rotate(cached_normal_, -yaw_);
       const double bearing = std::atan2(predicted.y, predicted.x - camera_x_);
-      if (!maze_planner::fitTargetWall(scan_points_, {camera_x_, 0.0}, bearing, &wall, 6.0,
+      if (maze_planner::fitTargetWall(scan_points_, {camera_x_, 0.0}, bearing, &wall, 6.0,
                                       maze_planner::norm(predicted - maze_planner::Point2(camera_x_, 0)),
-                                      .10) || maze_planner::dot(wall.outward, normal) < .94)
+                                      .10) && maze_planner::dot(wall.outward, normal) >= .94) {
+        input->bearing = std::atan2(wall.marker.y, wall.marker.x);
+      } else if ((now - cached_wall_time_).toSec() <= .5) {
+        // One or two dropped camera frames must not abandon a wall that was
+        // metric-confirmed within the last 0.5 s (that used to enter SEARCH
+        // and freeze at (0, 0)). Keep the odometry-predicted wall; every
+        // motion command is still swept against the live lidar.
+        wall.marker = predicted;
+        wall.outward = normal;
+      } else {
         return;
-      input->bearing = std::atan2(wall.marker.y, wall.marker.x);
+      }
     }
     input->wall_valid = true;
     input->wall_marker = wall.marker;
@@ -287,16 +297,28 @@ class DirectVisualController {
     if (input.target_visible || input.wall_valid) {
       search_side_ = input.bearing < 0.0 ? -1 : 1;
       search_start_ = ros::Time();
+      search_pan_valid_ = search_pan_swept_ = false;
     } else {
       aligning_ = false;
+      double pan = 0.0;
+      double tilt = 0.0;
+      const bool pan_fresh = !joint_received_.isZero() &&
+          gimbal_history_.angles(joint_received_, &pan, &tilt, gimbal_max_skew_);
       if (search_start_.isZero()) {
         search_start_ = now;
         search_center_yaw_ = yaw_;
+        search_pan_valid_ = pan_fresh;
+        search_start_pan_ = pan;
+        search_pan_swept_ = false;
+      } else if (pan_fresh && search_pan_valid_ &&
+                 std::fabs(pan - search_start_pan_) >= .03) {
+        search_pan_swept_ = true;
       }
       const double elapsed = (now - search_start_).toSec();
-      const double turn_speed = std::min(.28, params_.max_turn);
+      const double turn_speed = maze_planner::searchTurnSpeed(params_);
       double turn = 0.0;
-      if (odom_fresh && elapsed >= gimbal_sweep_hold_time_) {
+      if (odom_fresh && maze_planner::searchBaseTurnAllowed(
+                            elapsed, search_pan_swept_, gimbal_sweep_hold_time_)) {
         const double offset = std::atan2(std::sin(yaw_ - search_center_yaw_),
                                          std::cos(yaw_ - search_center_yaw_));
         if (search_side_ * offset >= M_PI / 4 - .05) search_side_ *= -1;
@@ -307,7 +329,13 @@ class DirectVisualController {
         publishState("BLOCKED: marker lost in terminal corridor");
         return;
       }
-      publishCommand(0.0, maze_planner::reactivePathClear(input, 0.0, turn, .25) ? turn : 0.0);
+      if (turn != 0.0 && !maze_planner::reactivePathClear(input, 0.0, turn, .25)) {
+        // Keep rotating above the chassis stiction knee when the fast sweep is
+        // blocked by a nearby wall, instead of freezing for the full hold.
+        const double fallback = search_side_ * std::min(.45, params_.max_turn);
+        turn = maze_planner::reactivePathClear(input, 0.0, fallback, .25) ? fallback : 0.0;
+      }
+      publishCommand(0.0, turn);
       publishState("SEARCH: gimbal-first bounded sweep");
       return;
     }
@@ -347,6 +375,8 @@ class DirectVisualController {
   double scan_timeout_{0.5}, observation_timeout_{0.5}, joint_timeout_{1.5};
   double front_clearance_{std::numeric_limits<double>::infinity()};
   double gimbal_sweep_hold_time_{2.6}, yaw_{0.0}, search_center_yaw_{0.0};
+  double search_start_pan_{0.0};
+  bool search_pan_valid_{false}, search_pan_swept_{false};
   maze_planner::Point2 odom_position_, cached_marker_, cached_normal_;
   ros::Time odom_time_, search_start_, cached_wall_time_, last_wall_scan_time_;
   maze_planner::GimbalHistory gimbal_history_;

@@ -19,8 +19,8 @@ global_costmap:
   # 拉长软代价梯度到 0.85m 并放缓衰减，使 GlobalPlanner 与 footprintReplan
   # 能清晰分辨“贴墙窄缝”与“宽阔大通道”，同时仍允许在唯一通道时通过窄口。
   inflation_layer:
-    inflation_radius: 0.85
-    cost_scaling_factor: 2.5
+    inflation_radius: 0.50
+    cost_scaling_factor: 3.0
 
   plugins:
     - {name: static_layer, type: "costmap_2d::StaticLayer"}

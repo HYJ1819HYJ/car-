@@ -27,6 +27,7 @@
 #include <maze_planner/gimbal_history.h>
 #include <maze_planner/finish_target_verification.h>
 #include <maze_planner/navigation_grid.h>
+#include <maze_planner/plan_failure_escape.h>
 #include <XmlRpcException.h>
 #include <XmlRpcValue.h>
 
@@ -308,6 +309,36 @@ class BlueGoalNavigator {
                     maze_planner::Point2(-0.1517, -0.245),
                     maze_planner::Point2(-0.1517, 0.245)};
     }
+    buildEscapeFootprint();
+  }
+
+  // The independent escape checker uses the exact same 24-vertex outline and
+  // 3 cm padding as stm32_bridge::trajectoryIntersects. Keep it in base frame.
+  void buildEscapeFootprint() {
+    escape_footprint_ = stm32_bridge::SafetyFootprint();
+    escape_footprint_.vertices.clear();
+    for (const auto& vertex : footprint_)
+      escape_footprint_.vertices.push_back({vertex.x, vertex.y});
+    if (escape_footprint_.vertices.size() >= 3) {
+      if (stm32_bridge::normalizeConvexFootprint(&escape_footprint_.vertices))
+        escape_footprint_.polygon_bounds_valid = true;
+      else
+        escape_footprint_.vertices.clear();
+    }
+    double front = 0.3483, rear = -0.1517, half_width = 0.245;
+    if (!escape_footprint_.vertices.empty()) {
+      front = rear = escape_footprint_.vertices.front().x;
+      half_width = std::fabs(escape_footprint_.vertices.front().y);
+      for (const auto& vertex : escape_footprint_.vertices) {
+        front = std::max(front, vertex.x);
+        rear = std::min(rear, vertex.x);
+        half_width = std::max(half_width, std::fabs(vertex.y));
+      }
+    }
+    escape_footprint_.front = front;
+    escape_footprint_.rear = rear;
+    escape_footprint_.half_width = half_width;
+    escape_footprint_.padding = 0.0;
   }
 
   void scanCb(const sensor_msgs::LaserScan::ConstPtr& msg) {
@@ -493,6 +524,13 @@ class BlueGoalNavigator {
       robot_yaw_rate_abs_ = 0.0;
       plan_stalled_entrances_ = 0;
       pending_observation_.reset();
+      escape_active_ = escape_grid_checked_ = escape_episode_started_ = false;
+      escape_goal_kind_ = GoalKind::NONE;
+      escape_reverse_m_ = 0.0;
+      escape_attempts_ = 0;
+      escape_last_time_ = ros::Time();
+      escape_goal_stamp_ = ros::Time();
+      approach_stage_start_ = ros::Time();
       current_goal_is_course_ = false;
       current_visual_standoff_ = visual_approach_standoff_;
       setParkingTolerance(false);
@@ -958,6 +996,9 @@ class BlueGoalNavigator {
     move_base_.sendGoal(goal);
     goal_active_ = true;
     goal_kind_ = kind;
+    goal_x_ = x;
+    goal_y_ = y;
+    goal_yaw_ = yaw;
     goal_sent_time_ = ros::Time::now();
     plan_failure_since_ = ros::Time();
     last_plan_failure_ = ros::Time();
@@ -1178,6 +1219,12 @@ class BlueGoalNavigator {
     if (terminal_active_ == msg->data) return;
     terminal_active_ = msg->data;
     if (terminal_active_ && goal_active_) move_base_.cancelGoal();
+    if (terminal_active_ && escape_active_) {
+      escape_active_ = false;
+      escape_grid_checked_ = false;
+      escape_goal_kind_ = GoalKind::NONE;
+      stopEscapeCommand();
+    }
     if (!terminal_active_ && enabled_ && target_locked_ && have_entrance_goal_)
       rejected_entrances_.emplace_back(current_approach_goal_.x, current_approach_goal_.y);
     goal_active_ = false;
@@ -1204,6 +1251,163 @@ class BlueGoalNavigator {
     geometry_msgs::Twist cmd;
     cmd.angular.z = angular;
     observe_cmd_pub_.publish(cmd);
+  }
+
+  // =========================================================================
+  // Plan-failure escape: the global planner can keep rejecting a start pose
+  // that sits inside its own padding/grid quantization. move_base then never
+  // calls TEB and the robot sits still forever. Back out with a bounded,
+  // fully checked reverse/turn, then retry the same goal.
+  // =========================================================================
+  bool escapeScanPoints(std::vector<stm32_bridge::SafetyPoint>* points) const {
+    if (!points || !have_scan_ ||
+        (ros::Time::now() - last_scan_time_).toSec() > .5) return false;
+    geometry_msgs::TransformStamped laser_to_base;
+    try {
+      laser_to_base = tf_buffer_.lookupTransform(
+          base_frame_, latest_scan_.header.frame_id, ros::Time(0), ros::Duration(0.05));
+    } catch (const std::exception&) {
+      return false;
+    }
+    const double laser_yaw = yawFromQuaternion(laser_to_base.transform.rotation);
+    const double lx = laser_to_base.transform.translation.x;
+    const double ly = laser_to_base.transform.translation.y;
+    points->clear();
+    for (std::size_t i = 0; i < latest_scan_.ranges.size(); ++i) {
+      const double range = latest_scan_.ranges[i];
+      if (!std::isfinite(range) || range <= latest_scan_.range_min ||
+          range >= latest_scan_.range_max || range > 5.0) continue;
+      const double angle = laser_yaw + latest_scan_.angle_min +
+                           i * latest_scan_.angle_increment;
+      const stm32_bridge::SafetyPoint point{lx + range * std::cos(angle),
+                                            ly + range * std::sin(angle)};
+      if (stm32_bridge::pointInsideFootprint(point, {0.0, 0.0}, 0.0,
+                                             escape_footprint_)) continue;
+      points->push_back(point);
+    }
+    return !points->empty();
+  }
+
+  void stopEscapeCommand() { observe_cmd_pub_.publish(geometry_msgs::Twist()); }
+
+  void beginPlanFailureEscape(const ros::Time& now,
+                              const maze_planner::Point2& robot, double yaw) {
+    escape_goal_kind_ = goal_kind_;
+    escape_goal_x_ = goal_x_;
+    escape_goal_y_ = goal_y_;
+    escape_goal_yaw_ = goal_yaw_;
+    if (goal_active_) move_base_.cancelGoal();
+    goal_active_ = false;
+    goal_kind_ = GoalKind::NONE;
+    plan_failure_since_ = ros::Time();
+    last_plan_failure_ = ros::Time();
+    escape_active_ = true;
+    escape_start_ = now;
+    escape_last_tick_ = now;
+    escape_start_pose_ = robot;
+    escape_start_yaw_ = yaw;
+    escape_grid_checked_ = false;
+    ++escape_attempts_;
+    if (!escape_episode_started_) {
+      escape_episode_started_ = true;
+      escape_episode_origin_ = robot;
+    }
+    stopEscapeCommand();
+    setState(escape_goal_kind_ == GoalKind::APPROACH ? State::APPROACH : State::SEARCH,
+             "planner blocked; running a checked escape");
+  }
+
+  void finishPlanFailureEscape(const ros::Time& now, bool resume) {
+    escape_active_ = false;
+    escape_last_time_ = now;
+    escape_grid_checked_ = false;
+    stopEscapeCommand();
+    plan_failure_since_ = ros::Time();
+    last_plan_failure_ = ros::Time();
+    const GoalKind kind = escape_goal_kind_;
+    escape_goal_kind_ = GoalKind::NONE;
+    if (!resume) return;
+    if (kind == GoalKind::SEARCH) {
+      sendMoveBaseGoal(escape_goal_x_, escape_goal_y_, escape_goal_yaw_, GoalKind::SEARCH);
+      setState(State::SEARCH, "checked escape complete; resuming corridor search");
+    } else if (kind == GoalKind::APPROACH) {
+      sendMoveBaseGoal(escape_goal_x_, escape_goal_y_, escape_goal_yaw_, GoalKind::APPROACH);
+      setState(State::APPROACH, "checked escape complete; resuming entrance approach");
+    }
+  }
+
+  bool runPlanFailureEscape(const ros::Time& now,
+                            const maze_planner::Point2& robot, double yaw) {
+    if (escape_active_) {
+      const double dt = std::max(0.0, std::min(0.10, (now - escape_last_tick_).toSec()));
+      escape_last_tick_ = now;
+      const double elapsed = (now - escape_start_).toSec();
+      const double moved = maze_planner::norm(robot - escape_start_pose_);
+      const double rotated = std::fabs(yawDifference(escape_start_yaw_, yaw));
+      bool grid_clear = false;
+      if (!escape_grid_checked_ && elapsed >= maze_planner::kEscapeMinDuration) {
+        escape_grid_checked_ = true;
+        const auto grid = activeGrid(robot, yaw);
+        grid_clear = grid.valid() && grid.footprintClear(
+            robot, yaw, footprint_, planner_collision_padding_);
+      }
+      std::vector<stm32_bridge::SafetyPoint> obstacles;
+      maze_planner::PlanFailureEscapeChoice choice;
+      if (escapeScanPoints(&obstacles)) {
+        maze_planner::PlanFailureEscapeInput input;
+        input.obstacles.swap(obstacles);
+        input.footprint = escape_footprint_;
+        choice = maze_planner::selectPlanFailureEscape(input);
+      }
+      if (choice.moving) {
+        geometry_msgs::Twist cmd;
+        cmd.linear.x = choice.v;
+        cmd.angular.z = choice.w;
+        observe_cmd_pub_.publish(cmd);
+        if (choice.reverse) escape_reverse_m_ += std::fabs(choice.v) * dt;
+      } else {
+        stopEscapeCommand();
+      }
+      if (maze_planner::planFailureEscapeFinished(elapsed, moved, rotated, grid_clear) ||
+          escape_reverse_m_ + 1e-9 >= maze_planner::kEscapeReverseCap)
+        finishPlanFailureEscape(now, true);
+      return true;
+    }
+    if (!goal_active_ ||
+        (goal_kind_ != GoalKind::SEARCH && goal_kind_ != GoalKind::APPROACH))
+      return false;
+    if (goal_sent_time_ != escape_goal_stamp_) {
+      escape_goal_stamp_ = goal_sent_time_;
+      escape_progress_pose_ = robot;
+      escape_progress_time_ = now;
+    }
+    if (maze_planner::norm(robot - escape_progress_pose_) >= .05) {
+      escape_progress_pose_ = robot;
+      escape_progress_time_ = now;
+    }
+    if (escape_episode_started_ &&
+        maze_planner::norm(robot - escape_episode_origin_) >= .50) {
+      escape_attempts_ = 0;
+      escape_reverse_m_ = 0.0;
+      escape_episode_started_ = false;
+    }
+    const bool plan_failing = !plan_failure_since_.isZero() &&
+        (now - last_plan_failure_).toSec() <= 1.5;
+    const double failure_seconds =
+        plan_failure_since_.isZero() ? 0.0 : (now - plan_failure_since_).toSec();
+    const double no_progress = (now - escape_progress_time_).toSec();
+    const bool cooldown = escape_last_time_.isZero() ||
+        (now - escape_last_time_).toSec() >= maze_planner::kEscapeCooldownSec;
+    if (escape_attempts_ >= 4) return false;
+    if (!maze_planner::planFailureEscapeDue(
+            plan_failing, failure_seconds, no_progress,
+            maze_planner::kEscapeReverseCap - escape_reverse_m_, cooldown))
+      return false;
+    ROS_WARN("Plan failed %.1fs with %.1fs and <0.05 m progress at (%.2f, %.2f); "
+             "checked escape #%d", failure_seconds, no_progress, robot.x, robot.y,
+             escape_attempts_ + 1);
+    beginPlanFailureEscape(now, robot, yaw);
+    return true;
   }
 
   void plannerDiagnosticsCb(const std_msgs::String::ConstPtr& msg) {
@@ -1360,6 +1564,8 @@ class BlueGoalNavigator {
       return;
     }
 
+    if (runPlanFailureEscape(now, robot, yaw)) return;
+
     if (target_locked_) {
       const bool search_active = goal_active_ && goal_kind_ == GoalKind::SEARCH;
       const bool search_plan_failing = !plan_failure_since_.isZero() &&
@@ -1370,7 +1576,26 @@ class BlueGoalNavigator {
               robot_yaw_rate_abs_, search_plan_failing);
       if (!defer_mid_turn) {
         const auto grid = activeGrid(robot, yaw);
-        if (runEntrance(grid, robot, yaw, now)) return;
+        // Swapping a healthy SEARCH goal for an APPROACH goal in the middle of
+        // a tight gate can turn the robot into the gate wall. Map11 r3 sent
+        // the approach at 7.4 cm wall clearance and wedged at 2.5 cm, where
+        // the 3 cm hard padding correctly forbids every motion. Keep the
+        // working SEARCH goal for at most 2 s until the pose is roomy.
+        const bool roomy = grid.valid() && grid.footprintClear(
+            robot, yaw, footprint_, planner_collision_padding_ + .05);
+        const double deferred = approach_stage_start_.isZero()
+            ? 0.0 : (now - approach_stage_start_).toSec();
+        maze_planner::ApproachStagingInput staging;
+        staging.search_goal_active = search_active;
+        staging.search_plan_healthy = !search_plan_failing;
+        staging.current_pose_roomy = roomy;
+        staging.deferred_seconds = deferred;
+        if (maze_planner::shouldDeferApproachForStaging(staging)) {
+          if (approach_stage_start_.isZero()) approach_stage_start_ = now;
+        } else {
+          approach_stage_start_ = ros::Time();
+          if (runEntrance(grid, robot, yaw, now)) return;
+        }
       }
     }
 
@@ -1916,6 +2141,18 @@ class BlueGoalNavigator {
   ros::Time last_localization_good_time_;
   double last_robot_yaw_{0.0}, robot_yaw_rate_abs_{0.0};
   int plan_stalled_entrances_{0};
+  // Plan-failure escape state (bounded, fully checked; see runPlanFailureEscape).
+  bool escape_active_{false}, escape_grid_checked_{false}, escape_episode_started_{false};
+  GoalKind escape_goal_kind_{GoalKind::NONE};
+  double escape_goal_x_{0.0}, escape_goal_y_{0.0}, escape_goal_yaw_{0.0};
+  double goal_x_{0.0}, goal_y_{0.0}, goal_yaw_{0.0};
+  double escape_start_yaw_{0.0}, escape_reverse_m_{0.0};
+  int escape_attempts_{0};
+  ros::Time escape_start_, escape_last_tick_, escape_last_time_, escape_goal_stamp_;
+  ros::Time escape_progress_time_;
+  ros::Time approach_stage_start_;
+  maze_planner::Point2 escape_start_pose_, escape_progress_pose_, escape_episode_origin_;
+  stm32_bridge::SafetyFootprint escape_footprint_;
   maze_planner::Point2 frontier_progress_pose_, approach_progress_pose_;
   maze_planner::FinishTargetVerification verification_;
   maze_planner::FalseFinishTargets false_targets_;
