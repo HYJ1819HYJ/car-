@@ -1,8 +1,11 @@
 # 迷宫小车竞速导航系统（ROS1 Noetic 上位机工程）
 
+> **项目状态：已结档（Archived）** — 2026-12-06 院赛最终成绩 **11.755 s（第一名）**，2026-12-07 归档至 `main` 分支，后续不再继续迭代。
+
 本仓库保存迷宫小车自主竞速项目的 **ROS Noetic 上位机软件**，涵盖 STM32 底盘与云台串口桥、编码器轮式里程计、LakiBeam 激光雷达自反射过滤、SLAM 建图、AMCL 定位、24 顶点完整车体轮廓防撞、`SmoothGlobalPlanner` + `ForwardTebLocalPlanner` 在线避障规划、蓝色 A4 目标视觉识别、激光-视觉交接调度与赛程自动录包工具。
 
-- **当前开发分支**：`asuka-main`（[版本记录](changelog)）
+- **项目状态与归档分支**：已结档，`main`（[版本记录](changelog)）
+- **最终比赛成绩**：**11.755 s，第一名**（2026-12-06 实车赛程；赛前新增 `1.1` / `1.2` 实机速度档已同步归档）
 - **工程边界**：本仓库仅包含车载端 ROS1 上位机源码、配置与运维脚本，**不包含** STM32 下位机固件；LakiBeam 厂商雷达驱动（`lakibeam1`）需单独置于 `LakiBeam_ws`（或 `outputs/competition-lidar-ws`）。
 - **版本控制约定**：编译缓存、现场地图录包及调测产物位于 `outputs/`，不纳入 Git 跟踪。
 
@@ -89,7 +92,7 @@ xiaoche/
 适用前提：宿主机已安装 Docker 与镜像 `xiaoche/ros1-noetic:latest`，且具备 LakiBeam 厂商雷达驱动工作空间（脚本按顺序自动查找 `$LAKIBEAM_WS` → `~/LakiBeam_ws` → `outputs/competition-lidar-ws` → `../LakiBeam_ws`）。
 
 ```bash
-git clone --branch asuka-main https://github.com/HYJ1819HYJ/car-.git xiaoche
+git clone https://github.com/HYJ1819HYJ/car-.git xiaoche
 cd xiaoche
 
 # 若雷达驱动放在工程目录下 outputs/competition-lidar-ws，请显式导出：
@@ -110,7 +113,7 @@ bash tools/competition_terminal.sh check
 
 ```bash
 sudo apt update && sudo apt install -y git
-git clone --branch asuka-main https://github.com/HYJ1819HYJ/car-.git ~/xiaoche
+git clone https://github.com/HYJ1819HYJ/car-.git ~/xiaoche
 cd ~/xiaoche
 chmod +x setup_ros_noetic.sh
 ./setup_ros_noetic.sh
@@ -158,23 +161,25 @@ docker run --rm --network none --user "$(id -u):$(id -g)" \
 | `map [场次名]` | 启动建图 | 启动底盘里程计、雷达过滤、`slam_toolbox` 与 RViz；省略场次名将交互提示输入 |
 | `rviz [场次名]` | 补开视图 | 建图阶段误关 RViz 时单独重新拉起 |
 | `save [场次名]` | 保存地图 | 校验起点周围 `0.25 m` 自由空间并保存 `map.yaml`、`map.pgm`、`start_pose.json` |
-| `ready [场次名] [选项]` | 常驻备赛 | 预热感知/定位/导航栈；支持 `--map <源场次>` 与 `--speed 0.8\|0.9\|1.0` |
+| `ready [场次名] [选项]` | 常驻备赛 | 预热感知/定位/导航栈；支持 `--map <源场次>` 与 `--speed 0.8\|0.9\|1.0\|1.1\|1.2` |
 | `status [场次名]` | 待命巡检 | 查看状态机、云台就绪、AMCL 位姿与雷达实时帧 |
 | `go [场次名]` | 发车录包 | 自动复位起点、清动态图、启动本轮 `rosbag`，绿灯后按 **Enter/空格** 发车，按 **r** 可重复位 |
 | `record [场次名]` | 独立录包 | 仅在非 `go` 流程下单独开启 `rosbag`（`go` 已内置自动录包，勿同时运行） |
 | `stop [场次名]` | 关闭清理 | 停止常驻容器与录包容器并封口 `.bag`（省略场次名时自动匹配当前运行场次） |
 
-#### 实机三档速度模式（`ready --speed` / `COMPETITION_SPEED_PROFILE`）
+#### 实机五档速度模式（`ready --speed` / `COMPETITION_SPEED_PROFILE`）
 
 由 [navigation_visual_handoff.launch](src/maze_bridge/launch/navigation_visual_handoff.launch) 与 `teb_local_planner_params_v2_*.yaml` 联动生效：
 
 | 档位 | TEB 配置 | 巡航上限 (`v` / `ω`) | 加速度 (`ax` / `aω`) | 末端视觉 (`v` / `ω`) | 视觉交接距离 | 说明 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **`0.8`（默认）** | `..._p08.yaml` | `0.80 m/s` / `1.00 rad/s` | `1.10` / `2.20` | `0.60 m/s` / `0.75 rad/s` | `1.80 m` | 默认推荐档，实机稳健性最佳 |
-| **`0.9`** | `..._p09.yaml` | `0.90 m/s` / `1.10 rad/s` | `1.30` / `2.50` | `0.65 m/s` / `0.80 rad/s` | `1.85 m` | 中高速实机测试档 |
-| **`1.0`** | `..._p10.yaml` | `1.00 m/s` / `1.20 rad/s` | `1.50` / `2.80` | `0.70 m/s` / `0.90 rad/s` | `1.95 m` | 高速实机测试档 |
+| **`0.9`** | `..._p09.yaml` | `0.90 m/s` / `1.10 rad/s` | `1.30` / `2.50` | `0.65 m/s` / `0.80 rad/s` | `1.85 m` | 中高速实机档 |
+| **`1.0`** | `..._p10.yaml` | `1.00 m/s` / `1.20 rad/s` | `1.50` / `2.80` | `0.70 m/s` / `0.90 rad/s` | `1.95 m` | 高速实机档 |
+| **`1.1`** | `..._p11.yaml` | `1.10 m/s` / `1.30 rad/s` | `1.70` / `3.10` | `0.75 m/s` / `0.95 rad/s` | `2.00 m` | 高速冲刺实机档 |
+| **`1.2`** | `..._p12.yaml` | `1.20 m/s` / `1.40 rad/s` | `1.90` / `3.40` | `0.80 m/s` / `1.00 rad/s` | `2.05 m` | 实机最高速度档 |
 
-> 注：`teb_local_planner_params_v2_fast135.yaml`（`1.35 m/s` / `1.85 rad/s`）仅保留作离线仿真调参归档，实机启动流程默认不调用；如确需环境变量覆盖，亦支持 `COMPETITION_SPEED_PROFILE=0.8|0.9|1.0`。
+> 注：`teb_local_planner_params_v2_fast135.yaml`（`1.35 m/s` / `1.85 rad/s`）仅保留作离线仿真调参归档，实机启动流程默认不调用；如确需环境变量覆盖，亦支持 `COMPETITION_SPEED_PROFILE=0.8|0.9|1.0|1.1|1.2`。
 
 #### 标准赛程快速命令串
 

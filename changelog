@@ -1,5 +1,14 @@
 # 项目变更记录
 
+## 2026-12-07：项目结档与实机 1.1 / 1.2 高速档归档（比赛 11.755 s 第一名）
+
+- **比赛结果与项目状态**：2026-12-06 院赛实车最终成绩 **11.755 s，获得第一名**；本项目于 2026-12-07 在 `main` 分支正式结档归档，后续不再继续迭代。
+- **赛前新增 `1.1` / `1.2` 实机速度档**（2026-12-05 上车前配置，已用于 2026-12-06 现场比赛）：
+  - 新增 `src/maze_bridge/launch/teb_local_planner_params_v2_p11.yaml`（巡航 `1.10 m/s` / `1.30 rad/s`，加速度 `1.70` / `3.10`，前进权重 `115`，`weight_optimaltime=5.0`）与 `teb_local_planner_params_v2_p12.yaml`（巡航 `1.20 m/s` / `1.40 rad/s`，加速度 `1.90` / `3.40`，前进权重 `130`，`weight_optimaltime=5.5`）。
+  - 更新 `src/maze_bridge/launch/navigation_visual_handoff.launch` 与 `tools/competition_terminal.sh`，扩展实机速度档至 `0.8 / 0.9 / 1.0 / 1.1 / 1.2` 五档（默认仍为 `0.8`），对应末端视觉速度上限最高放宽至 `0.80 m/s` / `1.00 rad/s`，交接距离最高 `2.05 m`；继续共用同一套安全层、24 点 STL 轮廓与受控倒车上限，`teb_local_planner_params_v2_fast135.yaml` 仍仅作离线仿真归档而不调用。
+  - 现场 `outputs/competition-fields/match-1206-0906/bags/` 参数快照记录了实车赛程中对 `1.0` 与 `1.2` 档的使用；原始地图与录包位于本地 `outputs/`，按仓库约定不纳入 Git 跟踪。
+- **文档与结档同步**：更新 `README.md`、`docs/README.md`、`docs/operations/实车比赛启动命令.md`、`docs/operations/实车比赛完整操作与自检手册.md` 与 `docs/tuning/TEB参数与仿真对照.md`，统一分支引用为 `main`、补齐五档速度表并标注结档状态与最终比赛成绩。
+
 ## 2026-11-25：蓝色终点识别与导航、视觉切换
 
 - 将终点颜色从红色改为竖放的蓝色 A4，提供 HSV 调整、斜视角识别和蓝色竖条过滤；支持摄像头重连后节点自动重启。
