@@ -59,12 +59,12 @@ if [[ "$action" == help || "$action" == --help ]]; then
   printf '      bash tools/competition_terminal.sh check\n'
   printf '      bash tools/competition_terminal.sh maps\n'
   printf '      bash tools/competition_terminal.sh map [场次名]\n'
-  printf '      bash tools/competition_terminal.sh ready [场次名] [--map 源地图场次] [--speed 0.8|0.9|1.0]\n'
+  printf '      bash tools/competition_terminal.sh ready [场次名] [--map 源地图场次] [--speed 0.8|0.9|1.0|1.1|1.2]\n'
   printf '      bash tools/competition_terminal.sh {rviz|save|status|go|record|stop} [场次名]\n'
   printf '\n提示：check 检查雷达网口/IP、底盘与云台串口、USB 相机、手柄及残留容器；\n'
   printf '      map 不传场次名或场次已存在时，会在交互终端提示输入新的场次名；\n'
   printf '      ready 不传场次名或目标场次缺地图时，会在交互终端弹出已有地图选择菜单；\n'
-  printf '      ready 速度档默认 0.8，可用 --speed 0.8|0.9|1.0 或 COMPETITION_SPEED_PROFILE 切换；\n'
+  printf '      ready 速度档默认 0.8，可用 --speed 0.8|0.9|1.0|1.1|1.2 或 COMPETITION_SPEED_PROFILE 切换；\n'
   printf '      rviz/save/status/go/record/stop 省略场次名时会自动匹配当前运行中的场次。\n'
   exit 0
 fi
@@ -398,7 +398,7 @@ case "$action" in
           shift 2
           ;;
         --speed)
-          [[ $# -ge 2 ]] || { printf '--speed 需要指定速度档位（0.8 / 0.9 / 1.0）。\n' >&2; exit 2; }
+          [[ $# -ge 2 ]] || { printf '--speed 需要指定速度档位（0.8 / 0.9 / 1.0 / 1.1 / 1.2）。\n' >&2; exit 2; }
           speed_profile="$2"
           shift 2
           ;;
@@ -427,8 +427,10 @@ case "$action" in
       0.8|0.80|p08) speed_profile="0.8" ;;
       0.9|0.90|p09) speed_profile="0.9" ;;
       1|1.0|1.00|p10) speed_profile="1.0" ;;
+      1.1|1.10|p11) speed_profile="1.1" ;;
+      1.2|1.20|p12) speed_profile="1.2" ;;
       *)
-        printf '不支持的速度档位：%s（当前实机仅启用 0.8 / 0.9 / 1.0，其余速度模式已保留但不调用）。\n' "$speed_profile" >&2
+        printf '不支持的速度档位：%s（当前实机启用 0.8 / 0.9 / 1.0 / 1.1 / 1.2，其余速度模式已保留但不调用）。\n' "$speed_profile" >&2
         exit 2
         ;;
     esac

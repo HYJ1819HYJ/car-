@@ -13,17 +13,19 @@
 | `teb_local_planner_params_v1.yaml` | 无 | **归档**，逐字保留分支基线 `7ad6750`，不加载 |
 | `teb_local_planner_params_v2.yaml` | `navigation_stack.launch` 默认 | **基础参数**，单一事实源 |
 | `teb_local_planner_params_v2_p08.yaml` | 主赛 0.8 档 | 实机默认档（与 v2 基础等价） |
-| `teb_local_planner_params_v2_p09.yaml` | 主赛 0.9 档 | 实机测试档 |
-| `teb_local_planner_params_v2_p10.yaml` | 主赛 1.0 档 | 实机测试档 |
+| `teb_local_planner_params_v2_p09.yaml` | 主赛 0.9 档 | 实机中高速档 |
+| `teb_local_planner_params_v2_p10.yaml` | 主赛 1.0 档 | 实机高速档 |
+| `teb_local_planner_params_v2_p11.yaml` | 主赛 1.1 档 | 实机高速冲刺档 |
+| `teb_local_planner_params_v2_p12.yaml` | 主赛 1.2 档 | 实机最高速度档 |
 | `teb_local_planner_params_v2_fast135.yaml` | 无 | **仅仿真高速档保留**，默认不加载 |
 | `teb_local_planner_params_v3_sim.yaml` | `competition_sim` | **仅仿真**覆盖，`optimize_teb:=false` 可关 |
 | `smooth_teb_params.yaml` | 兼容占位 | 已废弃，内容为空 `{}` |
 
-`speed_profile`（`0.8/0.9/1.0`）由 `navigation_visual_handoff.launch` 映射到
-`p08/p09/p10`，并由 `tools/competition_terminal.sh --speed` 传入。每次切换速度档都必须
+`speed_profile`（`0.8/0.9/1.0/1.1/1.2`）由 `navigation_visual_handoff.launch` 映射到
+`p08/p09/p10/p11/p12`，并由 `tools/competition_terminal.sh --speed` 传入。每次切换速度档都必须
 完整重启导航；YAML 在启动时读取，运行中改文件不生效。
 
-> 注意：`p08/p09/p10` YAML 内的 `footprint_model` 仍是旧的 4 点矩形，
+> 注意：`p08`–`p12` YAML 内的 `footprint_model` 仍是旧的 4 点矩形，
 > 但 `navigation_stack.launch` 在节点参数之后用
 > `src/maze_bridge/config/footprint_stl.yaml` 覆盖为 **24 顶点 STL 轮廓**。
 > 判断实际车体形状应以 launch 展开结果为准，不要只看 TEB YAML。
@@ -44,19 +46,21 @@
 
 > 单独启动 `navigation_stack.launch` 时，`max_v/max_w` 默认仍是 `0.50/0.75`，
 > 会在 YAML 之后覆盖 TEB 速度上限；主赛入口 `navigation_visual_handoff.launch`
-> 才把 0.8/0.9/1.0 档位传入。因此“v2 文件里是 0.80/1.00”不等于单独启动已按该速度运行。
+> 才把 0.8/0.9/1.0/1.1/1.2 档位传入。因此“v2 文件里是 0.80/1.00”不等于单独启动已按该速度运行。
 > v2 在 2026-10-25 版本化之后又经过多轮实车整改，当前值以文件为准；
 > `changelog` 中 10 月 25 日条目记录的 v1→v2 差异是当时快照，不是今天的最终值。
 
-### 实机三档（YAML + launch 覆盖后）
+### 实机五档（YAML + launch 覆盖后）
 
 | 档位 | `max_vel_x` | `max_vel_theta` | `acc_lim_x` | `acc_lim_theta` | 前进权重 | `weight_optimaltime` |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
 | `p08` / 0.8 | 0.80 m/s | 1.00 rad/s | 1.10 | 2.20 | 60 | 3.5 |
 | `p09` / 0.9 | 0.90 m/s | 1.10 rad/s | 1.30 | 2.50 | 80 | 4.0 |
 | `p10` / 1.0 | 1.00 m/s | 1.20 rad/s | 1.50 | 2.80 | 100 | 4.5 |
+| `p11` / 1.1 | 1.10 m/s | 1.30 rad/s | 1.70 | 3.10 | 115 | 5.0 |
+| `p12` / 1.2 | 1.20 m/s | 1.40 rad/s | 1.90 | 3.40 | 130 | 5.5 |
 
-三档的 `min_obstacle_dist=0.05`、`inflation_dist=0.24`、
+五档的 `min_obstacle_dist=0.05`、`inflation_dist=0.24`、
 `xy_goal_tolerance=0.15`、`yaw_goal_tolerance=0.20`、`allow_init_with_backwards_motion=false`
 保持一致。档位越高，前进权重与时间权重越大，抑制高速下的摆动与倒车倾向。
 

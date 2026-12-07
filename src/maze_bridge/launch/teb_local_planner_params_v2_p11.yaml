@@ -1,0 +1,87 @@
+# Real-car TEB profile: 1.1 (High-speed real-car test tier above 1.0).
+
+TebLocalPlannerROS:
+  odom_topic: /odom
+  map_frame: odom
+
+  teb_autosize: true
+  dt_ref: 0.18
+  dt_hysteresis: 0.04
+  global_plan_overwrite_orientation: false
+  allow_init_with_backwards_motion: false
+  max_global_plan_lookahead_dist: 2.10
+  global_plan_viapoint_sep: 0.45
+  via_points_ordered: true
+  feasibility_check_no_poses: 5
+  exact_arc_length: true
+  publish_feedback: false
+
+  max_vel_x: 1.10
+  max_vel_x_backwards: 0.15
+  max_vel_y: 0.0
+  max_vel_theta: 1.30
+  acc_lim_x: 1.70
+  acc_lim_y: 0.0
+  acc_lim_theta: 3.10
+  min_turning_radius: 0.0
+  wheelbase: 0.0
+  cmd_angle_instead_rotvel: false
+  is_footprint_dynamic: false
+
+  xy_goal_tolerance: 0.15
+  yaw_goal_tolerance: 0.20
+  latch_xy_goal_tolerance: true
+  free_goal_vel: false
+
+  footprint_model:
+    type: polygon
+    vertices: [[0.3483, 0.24], [0.3483, -0.24], [-0.1517, -0.24], [-0.1517, 0.24]]
+  min_obstacle_dist: 0.05
+  inflation_dist: 0.24
+  dynamic_obstacle_inflation_dist: 0.24
+  include_costmap_obstacles: true
+  include_dynamic_obstacles: false
+  costmap_obstacles_behind_robot_dist: 0.60
+  obstacle_poses_affected: 20
+  legacy_obstacle_association: false
+  obstacle_association_force_inclusion_factor: 2.0
+  obstacle_association_cutoff_factor: 8.0
+
+  no_inner_iterations: 4
+  no_outer_iterations: 3
+  optimization_activate: true
+  optimization_verbose: false
+  penalty_epsilon: 0.005
+  weight_max_vel_x: 2.5
+  weight_max_vel_theta: 2.0
+  weight_acc_lim_x: 2.0
+  weight_acc_lim_theta: 1.8
+  weight_kinematics_nh: 1000.0
+  weight_kinematics_forward_drive: 115.0
+  weight_kinematics_turning_radius: 1.0
+  weight_optimaltime: 5.0
+  weight_shortest_path: 0.0
+  weight_obstacle: 50.0
+  weight_inflation: 2.8
+  weight_viapoint: 0.45
+  weight_adapt_factor: 2.0
+
+  enable_homotopy_class_planning: false
+  enable_multithreading: true
+  max_number_classes: 1
+  selection_cost_hysteresis: 1.0
+  selection_prefer_initial_plan: 0.90
+  selection_obst_cost_scale: 1.0
+  selection_viapoint_cost_scale: 1.0
+  selection_alternative_time_cost: false
+  roadmap_graph_no_samples: 12
+  roadmap_graph_area_width: 2.0
+  viapoints_all_candidates: true
+  visualize_hc_graph: false
+
+  shrink_horizon_backup: true
+  shrink_horizon_min_duration: 5.0
+  oscillation_recovery: false
+  oscillation_v_eps: 0.05
+  oscillation_omega_eps: 0.10
+  oscillation_recovery_min_duration: 5.0
